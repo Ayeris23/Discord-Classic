@@ -3,6 +3,7 @@
 //  Discord Classic
 //
 
+#import "DCLabel.h"
 #import "DCTypingIndicatorView.h"
 #import "DCInterfaceStyle.h"
 #import "DCServerCommunicator.h"
@@ -67,7 +68,7 @@ static const NSTimeInterval DCTypingTimeout = 10.0;
     self.edgeShadowView = edgeShadow;
     self.edgeShadowGradient = gradient;
 
-    UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(
+    UILabel *label = [[DCLabel alloc] initWithFrame:CGRectMake(
         12.0f, 0.0f, frame.size.width - 24.0f, DCTypingBannerHeight)];
     label.font = [UIFont boldSystemFontOfSize:12.0f];
     label.textColor = [UIColor colorWithRed:168.0f / 255.0f

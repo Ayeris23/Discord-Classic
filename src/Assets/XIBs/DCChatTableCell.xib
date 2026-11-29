@@ -330,6 +330,7 @@
 				<string key="37.IBPluginDependency">com.apple.InterfaceBuilder.IBCocoaTouchPlugin</string>
 				<reference key="37.IBUserGuides" ref="0"/>
 				<boolean value="NO" key="37.showNotes"/>
+				<string key="38.CustomClassName">DCLabel</string>
 				<string key="38.IBPluginDependency">com.apple.InterfaceBuilder.IBCocoaTouchPlugin</string>
 				<reference key="38.IBUserGuides" ref="0"/>
 				<boolean value="NO" key="38.showNotes"/>
@@ -416,6 +417,14 @@
 					<object class="IBClassDescriptionSource" key="sourceIdentifier">
 						<string key="majorKey">IBProjectSource</string>
 						<string key="minorKey">./Classes/DCChatTableCell.h</string>
+					</object>
+				</object>
+				<object class="IBPartialClassDescription">
+					<string key="className">DCLabel</string>
+					<string key="superclassName">UILabel</string>
+					<object class="IBClassDescriptionSource" key="sourceIdentifier">
+						<string key="majorKey">IBProjectSource</string>
+						<string key="minorKey">./Classes/Interface/DCLabel.h</string>
 					</object>
 				</object>
 				<object class="IBPartialClassDescription">

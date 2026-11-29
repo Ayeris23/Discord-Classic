@@ -6,11 +6,23 @@
 //  Copyright (c) 2026 Ayeris All rights reserved.
 //
 
+#import "DCFontManager.h"
+#import "DCLabel.h"
 #import "DCInterfaceStyle.h"
 #import "DCInterfaceAssetCatalog.h"
 #import "DCUser.h"
 #import "DCGuild.h"
 #import "DCRole.h"
+
+@interface DCNavigationTitleLabel : DCLabel
+@end
+
+@implementation DCNavigationTitleLabel
+@end
+
+static UIFont *DCNavigationTitleFont(void) {
+    return [UIFont fontWithName:@"HelveticaNeue-Bold" size:20.0f] ?: [UIFont boldSystemFontOfSize:20.0f];
+}
 
 @implementation DCInterfaceStyle
 
@@ -20,14 +32,43 @@
 
 + (void)applyNavigationTitleStyleToBar:(UINavigationBar *)navigationBar {
     if (!navigationBar) return;
-    UIFont *font = [UIFont fontWithName:@"HelveticaNeue-Bold" size:20.0f];
-    if (!font) font = [UIFont boldSystemFontOfSize:20.0f];
+    UIFont *font = DCNavigationTitleFont();
     navigationBar.titleTextAttributes = @{
         UITextAttributeFont : font,
         UITextAttributeTextColor : [UIColor whiteColor],
         UITextAttributeTextShadowColor : [UIColor blackColor],
         UITextAttributeTextShadowOffset : [NSValue valueWithUIOffset:UIOffsetMake(0.0f, -1.0f)]
     };
+}
+
++ (void)setNavigationTitle:(NSString *)title forItem:(UINavigationItem *)item {
+    if (!item) return;
+    item.title = title;
+    BOOL ownTitleView = [item.titleView isKindOfClass:[DCNavigationTitleLabel class]];
+    if (item.titleView && !ownTitleView) return;
+    if (![DCLabel textNeedsCascade:title] || [[NSUserDefaults standardUserDefaults] boolForKey:@"hackyMode"]) {
+        if (ownTitleView) item.titleView = nil;
+        return;
+    }
+
+    DCNavigationTitleLabel *label = ownTitleView ? (DCNavigationTitleLabel *)item.titleView :
+        [[DCNavigationTitleLabel alloc] initWithFrame:CGRectZero];
+    label.backgroundColor = [UIColor clearColor];
+    label.font = DCNavigationTitleFont();
+    label.textColor = [UIColor whiteColor];
+    label.shadowColor = [UIColor blackColor];
+    label.shadowOffset = CGSizeMake(0.0f, -1.0f);
+    label.textAlignment = UITextAlignmentCenter;
+    label.lineBreakMode = UILineBreakModeTailTruncation;
+    label.userInteractionEnabled = NO;
+    label.text = title;
+    CGSize screenSize = [UIScreen mainScreen].bounds.size;
+    CGFloat width = MAX(screenSize.width, screenSize.height);
+    if ([DCFontManager sharedManager].isPrepared) {
+        width = MIN(width, [DCLabel naturalSizeForLabel:label].width + 2.0f);
+    }
+    label.frame = CGRectMake(0.0f, 0.0f, width, 30.0f);
+    item.titleView = label;
 }
 
 + (UIImage *)primaryBarButtonBackgroundImage {

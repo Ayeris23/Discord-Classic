@@ -7,9 +7,12 @@
 //
 
 #import <UIKit/UIKit.h>
+#import <CoreText/CoreText.h>
 
 @interface DCLabel : UILabel
 
-- (void)setCoreTextFallback:(NSAttributedString *)text;
+// Measures the current text using the same font as the drawing path.
++ (CGSize)naturalSizeForLabel:(UILabel *)label;
++ (BOOL)textNeedsCascade:(NSString *)text;
 
 @end

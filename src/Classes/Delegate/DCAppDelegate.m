@@ -6,6 +6,7 @@
 //  Copyright (c) 2018 bag.xml. All rights reserved.
 //
 
+#import "DCFontManager.h"
 #import "DCInterfaceStyle.h"
 #import "DCAppDelegate.h"
 #include "SDWebImageManager.h"
@@ -296,7 +297,7 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
 
     DCChatViewController *splitChat = [self mainSplitChatViewController];
     if (splitChat) {
-        splitChat.navigationItem.title = restoredChannel.name;
+        [DCInterfaceStyle setNavigationTitle:restoredChannel.name forItem:splitChat.navigationItem];
         DBGLOG(@"[ColdStart] Preloaded split detail for chat %@", channelID);
         return YES;
     }
@@ -332,7 +333,7 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
         return NO;
     }
 
-    chat.navigationItem.title = restoredChannel.name;
+    [DCInterfaceStyle setNavigationTitle:restoredChannel.name forItem:chat.navigationItem];
     [navigationController setViewControllers:
         [NSArray arrayWithObjects:menu, chat, nil]
                                      animated:NO];
@@ -454,6 +455,10 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
 
     if (self.experimental && self.hackyMode) {
         [[NSUserDefaults standardUserDefaults] setBool:NO forKey:@"hackyMode"];
+    }
+
+    if (self.experimental || !self.hackyMode) {
+        [[DCFontManager sharedManager] prepareBundledFontsWithCompletion:nil];
     }
 
     if (self.experimental) {

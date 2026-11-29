@@ -3,6 +3,7 @@
 //  Discord Classic
 //
 
+#import "DCLabel.h"
 #import "DCMemberListSectionHeaderView.h"
 #import "DCInterfaceStyle.h"
 
@@ -30,7 +31,7 @@ static const CGFloat DCMemberListHeaderHeight = 22.0f;
     self.backgroundColor = [UIColor colorWithPatternImage:
                             [DCInterfaceStyle notificationBackgroundImage]];
 
-    UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(
+    UILabel *label = [[DCLabel alloc] initWithFrame:CGRectMake(
         10.0f, 0.0f, MAX(0.0f, frame.size.width - 20.0f), DCMemberListHeaderHeight)];
     label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     label.backgroundColor = [UIColor clearColor];

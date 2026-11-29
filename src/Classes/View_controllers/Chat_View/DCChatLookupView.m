@@ -6,6 +6,7 @@
 //  Copyright (c) 2026 Ayeris All rights reserved.
 //
 
+#import "DCLabel.h"
 #import "DCChatLookupView.h"
 #import "DCUser.h"
 #import "DCGuild.h"
@@ -40,7 +41,7 @@ static const NSUInteger DCChatLookupMaximumResults = 500;
         self.statusIndicator = [[UIImageView alloc] initWithFrame:CGRectMake(28, 27, 13, 13)];
         [self.contentView addSubview:self.statusIndicator];
 
-        self.nickname = [[UILabel alloc] initWithFrame:CGRectZero];
+        self.nickname = [[DCLabel alloc] initWithFrame:CGRectZero];
         self.nickname.backgroundColor = [UIColor clearColor];
         self.nickname.font = [UIFont boldSystemFontOfSize:17.0f];
         self.nickname.lineBreakMode = UILineBreakModeTailTruncation;
@@ -48,7 +49,7 @@ static const NSUInteger DCChatLookupMaximumResults = 500;
         self.nickname.shadowOffset = CGSizeMake(0, 1);
         [self.contentView addSubview:self.nickname];
 
-        self.username = [[UILabel alloc] initWithFrame:CGRectZero];
+        self.username = [[DCLabel alloc] initWithFrame:CGRectZero];
         self.username.backgroundColor = [UIColor clearColor];
         self.username.textColor = [UIColor colorWithWhite:128.0f/255.0f alpha:1.0f];
         self.username.font = [UIFont fontWithName:@"HelveticaNeue" size:10.0f] ?: [UIFont systemFontOfSize:10.0f];
@@ -64,8 +65,8 @@ static const NSUInteger DCChatLookupMaximumResults = 500;
     [super layoutSubviews];
     CGFloat width = self.contentView.bounds.size.width;
     CGFloat available = MAX(0.0f, floorf(width - 60.0f));
-    CGFloat rawWidth = ceilf([self.username.text sizeWithFont:self.username.font].width) + 2.0f;
-    CGFloat nameWidth = ceilf([self.nickname.text sizeWithFont:self.nickname.font].width);
+    CGFloat rawWidth = ceilf([DCLabel naturalSizeForLabel:self.username].width) + 2.0f;
+    CGFloat nameWidth = ceilf([DCLabel naturalSizeForLabel:self.nickname].width);
     BOOL showRaw = self.username.text.length &&
                    ![self.username.text isEqualToString:self.nickname.text] &&
                    rawWidth < available * 0.48f &&

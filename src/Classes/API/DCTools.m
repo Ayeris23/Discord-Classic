@@ -27,6 +27,8 @@
 #import "SDWebImageManager.h"
 #include "TSMarkdownParser.h"
 #import "DCMarkdownParser.h"
+#import "DCFontManager.h"
+#import "DCCacheManager.h"
 #import "UIImage+animatedGIF.h"
 #import "UILazyImage.h"
 #import "DCContentManager.h"
@@ -415,6 +417,14 @@ static void DCApplyLegacyUnicodeCompatibility(DCMessage *message) {
             }
         }
 
+        // Standalone symbols covered by a bundled font can use Core Text's cascade.
+        // Keep unsupported emoji sequences and explicit emoji presentation guarded.
+        if (simpleSingleScalar && !hasEmojiPresentationSelector &&
+            !canRouteScalar && [[DCFontManager sharedManager] bundledFontsCoverScalar:firstModernEmojiScalar]) {
+            index = NSMaxRange(cluster);
+            continue;
+        }
+
         NSDictionary *attributes = [rendered attributesAtIndex:cluster.location
                                                   effectiveRange:NULL];
         NSAttributedString *placeholder = [[NSAttributedString alloc]
@@ -589,6 +599,26 @@ static NSString *DCPrettyTimestampForDate(NSDate *date) {
 }
 
 @implementation DCTools
+
++ (BOOL)refreshPendingUnicodeForMessage:(DCMessage *)message {
+    NSAttributedString *pending = message.pendingUnicodeContent;
+    if (!pending) return NO;
+    DCFontManager *manager = [DCFontManager sharedManager];
+    if (!manager.isPrepared) return NO;
+    if (!manager.hasCascadeFonts) {
+        message.pendingUnicodeContent = nil;
+        return NO;
+    }
+
+    message.attributedContent = [manager attributedStringByApplyingCascade:pending];
+    DCApplyLegacyUnicodeCompatibility(message);
+    if (message.snowflake.length) {
+        [[DCCacheManager sharedInstance] invalidateSnowflake:message.snowflake];
+    }
+    // Publish after the final attributed string and cache invalidation are complete.
+    message.pendingUnicodeContent = nil;
+    return YES;
+}
 
 + (NSString *)prettyTimestampForDate:(NSDate *)date {
     return DCPrettyTimestampForDate(date);
@@ -2161,6 +2191,8 @@ static void DCFillMissingUserFieldsFromJSON(DCUser *user, NSDictionary *jsonUser
          */
         CGSize contentSize = CGSizeMake(contentWidth, 0.0f);
         newMessage.attributedContent = nil;
+        DCFontManager *fontManager = [DCFontManager sharedManager];
+        BOOL fontsAvailable = fontManager.hasCascadeFonts;
         if ([newMessage.content length] > 0) {
             NSAttributedString *attributedText = [[DCMarkdownParser sharedParser]
                 attributedStringFromMarkdown:newMessage.content
@@ -2206,6 +2238,14 @@ static void DCFillMissingUserFieldsFromJSON(DCUser *user, NSDictionary *jsonUser
          * This is intentionally render-only: newMessage.content/rawContent stay
          * unchanged even when an unsupported cluster needs a placeholder.
          */
+        if (!fontsAvailable && ![[NSUserDefaults standardUserDefaults] boolForKey:@"hackyMode"] &&
+            [DCFontManager textNeedsCascade:newMessage.attributedContent.string]) {
+            if (fontManager.hasCascadeFonts) {
+                newMessage.attributedContent = [fontManager attributedStringByApplyingCascade:newMessage.attributedContent];
+            } else if (!fontManager.isPrepared) {
+                newMessage.pendingUnicodeContent = [newMessage.attributedContent copy];
+            }
+        }
         DCApplyLegacyUnicodeCompatibility(newMessage);
 
         perfMarkdownEnd = CFAbsoluteTimeGetCurrent();

@@ -6,6 +6,7 @@
 //  Copyright (c) 2026 Ayeris All rights reserved.
 //
 
+#import "DCLabel.h"
 #import "DCImageMessageOverlayView.h"
 #import "DCChatTableCell.h"
 #import "DCMessage.h"
@@ -134,7 +135,7 @@ static const CGFloat DCImageMessageOverlayBottomPadding = 6.0f;
     CGFloat gap = 8.0f;
     CGFloat rightPadding = 8.0f;
     CGSize timestampSize = [timestamp sizeWithFont:cell.timestampLabel.font];
-    CGSize nameSize = [displayName sizeWithFont:cell.authorLabel.font];
+    CGSize nameSize = [DCLabel naturalSizeForLabel:cell.authorLabel];
     CGFloat maxRightEdge = MAX(authorOriginX, width - rightPadding);
     CGFloat naturalTimestampX = authorOriginX + nameSize.width + gap;
     CGFloat maxTimestampX = MAX(authorOriginX, maxRightEdge - timestampSize.width);

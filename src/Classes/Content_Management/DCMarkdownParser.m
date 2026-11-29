@@ -10,6 +10,7 @@
 //
 
 #import "DCMarkdownParser.h"
+#import "DCFontManager.h"
 #import "DTCoreTextConstants.h"
 #import "DCServerCommunicator.h"
 #import "DCUser.h"
@@ -501,7 +502,7 @@ static BOOL DCMarkdownGuildsMatch(DCGuild *a, DCGuild *b) {
                           range:NSMakeRange(0, result.length)];
     }
         
-    return [result copy];
+    return [[[DCFontManager sharedManager] attributedStringByApplyingCascade:result] copy];
 }
 
 - (NSAttributedString *)attributedStringFromMarkdown:(NSString *)markdown

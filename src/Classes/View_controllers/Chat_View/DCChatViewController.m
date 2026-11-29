@@ -6,6 +6,8 @@
 //  Copyright (c) 2018 bag.xml. All rights reserved.
 //
 
+#import "DCFontManager.h"
+#import "DCLabel.h"
 #import "DCInterfaceStyle.h"
 #import "DCActionSheetPresenter.h"
 #import "DCChatViewController.h"
@@ -1270,7 +1272,7 @@ static CGFloat DCPresentationRunwayTargetPoints(CGFloat velocityY, CGFloat viewp
         icon.userInteractionEnabled = NO;
         [sourceTag addSubview:icon];
 
-        UILabel *name = [[UILabel alloc] initWithFrame:CGRectZero];
+        UILabel *name = [[DCLabel alloc] initWithFrame:CGRectZero];
         name.tag = DCForwardedSourceNameTag;
         name.backgroundColor = [UIColor clearColor];
         name.font = [UIFont boldSystemFontOfSize:10.0f];
@@ -1323,7 +1325,7 @@ static CGFloat DCPresentationRunwayTargetPoints(CGFloat velocityY, CGFloat viewp
     CGSize timestampSize = [timestamp.text sizeWithFont:timestamp.font];
     CGFloat timestampWidth = timestampSize.width;
     CGFloat maxNameWidth = MAX(0.0f, availableWidth - timestampWidth);
-    CGSize nameSize = [name.text sizeWithFont:name.font];
+    CGSize nameSize = [DCLabel naturalSizeForLabel:name];
     CGFloat nameWidth = MIN(nameSize.width, maxNameWidth);
 
     const CGFloat labelHeight = 16.0f;
@@ -2141,6 +2143,10 @@ static dispatch_queue_t chat_presentation_queue;
                                                name:@"GuildMemberListUpdated"
                                              object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(handleFontsPrepared:)
+                                               name:DCFontManagerDidPrepareNotification
+                                             object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
                                            selector:@selector(chatLookupGuildMembersReceived:)
                                                name:@"DCChatLookupGuildMembersReceived"
                                              object:nil];
@@ -2788,7 +2794,7 @@ static dispatch_queue_t chat_presentation_queue;
     }
 
     DCChannel *channel = DCServerCommunicator.sharedInstance.selectedChannel;
-    self.navigationItem.title = channel.name.length ? channel.name : @"Chat";
+    [DCInterfaceStyle setNavigationTitle:channel.name.length ? channel.name : @"Chat" forItem:self.navigationItem];
     [self updateMessageComposerForSelectedChannel];
 }
 
@@ -4591,6 +4597,44 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     }
 }
 
+- (void)handleFontsPrepared:(NSNotification *)notification {
+    [self.referencePresentationCache removeAllObjects];
+    if (!self.isViewLoaded || !self.view.window) return;
+
+    BOOL reload = NO;
+    NSString *anchor = nil;
+    CGFloat viewportY = 0.0f;
+    if ([DCFontManager sharedManager].hasCascadeFonts) {
+        for (DCMessage *message in self.messages) {
+            if (!message.pendingUnicodeContent) continue;
+            if (!reload) [self captureVisibleMessageAnchorSnowflake:&anchor viewportY:&viewportY];
+            if ([DCTools refreshPendingUnicodeForMessage:message]) reload = YES;
+        }
+        if (!reload) {
+            for (NSIndexPath *path in [self.chatTableView indexPathsForVisibleRows]) {
+                NSInteger index = [self modelIndexForRow:path.row];
+                if (index < 0 || index >= (NSInteger)self.messages.count) continue;
+                DCMessage *message = self.messages[index];
+                if (message.messageType == DCMessageTypeReply &&
+                    [DCFontManager textNeedsCascade:[self referencePreviewTextForMessage:message]]) {
+                    [self captureVisibleMessageAnchorSnowflake:&anchor viewportY:&viewportY];
+                    reload = YES;
+                    break;
+                }
+            }
+        }
+    }
+    if (reload) {
+        BOOL wasRestoring = self.restoringWindowPosition;
+        self.restoringWindowPosition = YES;
+        [self.chatTableView reloadData];
+        [self.chatTableView layoutIfNeeded];
+        if (anchor.length) [self restoreVisibleMessageAnchorSnowflake:anchor viewportY:viewportY];
+        self.restoringWindowPosition = wasRestoring;
+    }
+    [self handleGuildMemberListUpdated:notification];
+}
+
 - (void)handleGuildMemberListUpdated:(NSNotification *)notification {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -4655,7 +4699,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         if (!layout.grouped && message.author) {
             NSString *displayName = [message.author displayNameInGuild:guild] ?: @"";
             CGSize timestampSize = [message.prettyTimestamp sizeWithFont:cell.timestampLabel.font];
-            CGSize nameSize = [displayName sizeWithFont:cell.authorLabel.font];
+            cell.authorLabel.text = displayName;
+            CGSize nameSize = [DCLabel naturalSizeForLabel:cell.authorLabel];
 
             CGFloat authorOriginX = cell.authorLabel.x;
             CGFloat gap = 8.0f;
@@ -4666,7 +4711,6 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             CGFloat actualTimestampX = MIN(naturalTimestampX, maxTimestampX);
             CGFloat actualNameWidth = MAX(0.0f, actualTimestampX - authorOriginX - gap);
 
-            cell.authorLabel.text = displayName;
             cell.authorLabel.textColor = [DCInterfaceStyle roleColorForUser:message.author inGuild:guild];
             cell.authorLabel.frame = CGRectMake(authorOriginX,
                                                  cell.authorLabel.y,
@@ -4685,15 +4729,14 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             NSString *referenceAuthorName =
                 [reference.author displayNameInGuild:guild] ?: @"";
 
-            CGSize nameSize =
-                [referenceAuthorName sizeWithFont:[UIFont boldSystemFontOfSize:10.0f]];
+            cell.referencedAuthorLabel.text = referenceAuthorName;
+            CGSize nameSize = [DCLabel naturalSizeForLabel:cell.referencedAuthorLabel];
             CGFloat referenceAuthorWidth = 80.0f + nameSize.width;
             CGFloat maximumAuthorWidth =
                 MAX(80.0f, self.chatTableView.width - 80.0f);
             referenceAuthorWidth = MIN(referenceAuthorWidth, maximumAuthorWidth);
 
             reference.authorNameWidth = referenceAuthorWidth;
-            cell.referencedAuthorLabel.text = referenceAuthorName;
             cell.referencedAuthorLabel.textColor =
                 [DCInterfaceStyle roleColorForUser:reference.author inGuild:guild];
 
@@ -6080,6 +6123,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (modelIndex < 0 || modelIndex >= (NSInteger)self.messages.count) return nil;
 
     DCMessage *message = self.messages[modelIndex];
+    [DCTools refreshPendingUnicodeForMessage:message];
     DCMessage *previousMessage = (modelIndex > 0) ? self.messages[modelIndex - 1] : nil;
     DCMessage *nextMessage = (modelIndex + 1 < (NSInteger)self.messages.count)
         ? self.messages[modelIndex + 1] : nil;
@@ -6197,6 +6241,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
             NSString *sourceText = [self referencePreviewTextForMessage:message];
             if (!sourceText) continue;
+            if (![DCFontManager sharedManager].hasCascadeFonts &&
+                ![DCFontManager sharedManager].isPrepared &&
+                [DCFontManager textNeedsCascade:sourceText]) continue;
 
             /*
              * Mention/custom-emoji parsing consults (and for uncached emoji can
@@ -8557,7 +8604,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         DCCInfoViewController *rightSidebar = [segue destinationViewController];
 
         if ([rightSidebar isKindOfClass:[DCCInfoViewController class]]) {
-            [rightSidebar.navigationItem setTitle:self.navigationItem.title];
+            [DCInterfaceStyle setNavigationTitle:self.navigationItem.title forItem:rightSidebar.navigationItem];
         }
     }
 
@@ -8891,7 +8938,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     CGFloat gap = 8.0f;
     CGFloat rightPadding = 8.0f;
     CGSize statusSize = [cell.timestampLabel.text sizeWithFont:cell.timestampLabel.font];
-    CGSize nameSize = [displayName sizeWithFont:cell.authorLabel.font];
+    CGSize nameSize = [DCLabel naturalSizeForLabel:cell.authorLabel];
     CGFloat maxRightEdge = MAX(authorOriginX, width - rightPadding);
     CGFloat naturalStatusX = authorOriginX + nameSize.width + gap;
     CGFloat maxStatusX = MAX(authorOriginX, maxRightEdge - statusSize.width);
@@ -8938,7 +8985,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     CGFloat gap = 8.0f;
     CGFloat rightPadding = 8.0f;
     CGSize statusSize = [status sizeWithFont:cell.timestampLabel.font];
-    CGSize nameSize = [cell.authorLabel.text sizeWithFont:cell.authorLabel.font];
+    CGSize nameSize = [DCLabel naturalSizeForLabel:cell.authorLabel];
     CGFloat maxRightEdge = MAX(authorOriginX, width - rightPadding);
     CGFloat naturalStatusX = authorOriginX + nameSize.width + gap;
     CGFloat maxStatusX = MAX(authorOriginX, maxRightEdge - statusSize.width);
@@ -9372,7 +9419,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                     userInfo:@{@"channelId": channel.snowflake}];
     
     // Swap chat in place. An offscreen chat loads the target on viewWillAppear:.
-    self.navigationItem.title = channel.name;
+    [DCInterfaceStyle setNavigationTitle:channel.name forItem:self.navigationItem];
     if (!self.navigationController ||
         self.navigationController.topViewController == self) {
         [self activateSelectedChannel];

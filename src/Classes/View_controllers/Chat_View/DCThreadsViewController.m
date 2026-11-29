@@ -6,6 +6,7 @@
 //  Copyright (c) 2026 Ayeris All rights reserved.
 //
 
+#import "DCLabel.h"
 #import "DCThreadsViewController.h"
 #import "DCChannel.h"
 #import "DCThreadCreateViewController.h"
@@ -139,7 +140,7 @@ static NSString *DCThreadRelativeTime(NSString *snowflake) {
     _separatorLow.userInteractionEnabled = NO;
     [self.contentView addSubview:_separatorLow];
 
-    _threadTitle = [[UILabel alloc] initWithFrame:CGRectZero];
+    _threadTitle = [[DCLabel alloc] initWithFrame:CGRectZero];
     _threadTitle.backgroundColor = [UIColor clearColor];
     _threadTitle.font = [UIFont boldSystemFontOfSize:16.0f];
     _threadTitle.textColor = [UIColor whiteColor];
@@ -155,7 +156,7 @@ static NSString *DCThreadRelativeTime(NSString *snowflake) {
     _referencedProfileImage.layer.cornerRadius = 10.0f;
     [self.contentView addSubview:_referencedProfileImage];
 
-    _authorLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _authorLabel = [[DCLabel alloc] initWithFrame:CGRectZero];
     _authorLabel.backgroundColor = [UIColor clearColor];
     _authorLabel.font = [UIFont boldSystemFontOfSize:13.0f];
     _authorLabel.textColor = [UIColor lightGrayColor];

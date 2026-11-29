@@ -7,7 +7,6 @@
 //
 
 #import "DCInterfaceStyle.h"
-#import "DCFontManager.h"
 #import "DCActionSheetPresenter.h"
 #import "DCMenuViewController.h"
 #import "DCConnectionPopup.h"
@@ -579,8 +578,7 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
         [detailNavigationController popToRootViewControllerAnimated:NO];
     }
 
-    chatViewController.navigationItem.title =
-        self.selectedChannel.name ?: @"Chat";
+    [DCInterfaceStyle setNavigationTitle:self.selectedChannel.name ?: @"Chat" forItem:chatViewController.navigationItem];
     [chatViewController activateSelectedChannel];
     [NSNotificationCenter.defaultCenter
         postNotificationName:@"GuildMemberListUpdated"
@@ -1315,7 +1313,7 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
 - (void)synchronizeSelectedGuildUI {
     DCGuild *guild = self.selectedGuild;
     if (!guild) {
-        [self.navigationItem setTitle:@"Discord"];
+        [DCInterfaceStyle setNavigationTitle:@"Discord" forItem:self.navigationItem];
         self.guildLabel.text = @"Discord";
         self.totalView.hidden = YES;
         self.guildTotalView.hidden = NO;
@@ -1333,7 +1331,7 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
     }
 
     NSString *guildName = guild.name ?: @"Discord";
-    [self.navigationItem setTitle:guildName];
+    [DCInterfaceStyle setNavigationTitle:guildName forItem:self.navigationItem];
     self.guildLabel.text = guildName;
 
     if ([self isDirectMessagesGuild:guild]) {
@@ -1452,20 +1450,6 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
              forBarMetrics:UIBarMetricsDefault];
     [DCInterfaceStyle applyNavigationTitleStyleToBar:self.navigationController.navigationBar];
     [self installMenuRefreshControls];
-
-    if (![[NSUserDefaults standardUserDefaults] boolForKey:@"hackyMode"]) {
-        __weak DCMenuViewController *weakSelf = self;
-        [[DCFontManager sharedManager] prepareBundledFontsWithCompletion:^{
-            DCMenuViewController *menu = weakSelf;
-            if (!menu || ![menu isDirectMessagesGuild:menu.selectedGuild]) return;
-            for (UITableViewCell *cell in [menu.channelTableView visibleCells]) {
-                if ([cell isKindOfClass:[DCPrivateChannelTableCell class]]) {
-                    DCPrivateChannelTableCell *privateCell = (DCPrivateChannelTableCell *)cell;
-                    [privateCell setDisplayName:privateCell.nameLabel.text];
-                }
-            }
-        }];
-    }
 
     self.experimentalMode =
         [[NSUserDefaults standardUserDefaults] boolForKey:@"experimentalMode"];
@@ -1900,7 +1884,7 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
          [self.selectedGuild.snowflake isEqualToString:guild.snowflake])) {
         self.selectedGuild = guild;
         if (self.displayChannelsGuild != guild) [self reloadChannelTable];
-        [self.navigationItem setTitle:guild.name];
+        [DCInterfaceStyle setNavigationTitle:guild.name forItem:self.navigationItem];
         self.guildLabel.text = guild.name;
         self.guildBanner.image = guild.banner ?: [DCInterfaceStyle guildBannerPlaceholderImage];
     }
@@ -2793,9 +2777,9 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
                     NSString *displayName = [buddy displayName];
                     if (displayName.length) {
                         channelAtRowIndex.name = displayName;
-                        [cell setDisplayName:displayName];
+                        cell.nameLabel.text = displayName;
                     } else {
-                        [cell setDisplayName:channelAtRowIndex.name];
+                        cell.nameLabel.text = channelAtRowIndex.name;
                     }
 
                     // Visible DM rows should be able to finish their own avatar
@@ -2817,7 +2801,7 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
                 } else {
                     // Always overwrite reused-cell state, even when recipient
                     // hydration is temporarily incomplete.
-                    [cell setDisplayName:channelAtRowIndex.name];
+                    cell.nameLabel.text = channelAtRowIndex.name;
                     cell.pfp.image = [channelAtRowIndex.icon isKindOfClass:[UIImage class]]
                         ? channelAtRowIndex.icon : nil;
                     cell.statusImage.hidden = YES;
@@ -2932,7 +2916,7 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
     NSString *formattedChannelName;
 
     formattedChannelName = selectedChannel.name;
-    chatViewController.navigationItem.title = formattedChannelName;
+    [DCInterfaceStyle setNavigationTitle:formattedChannelName forItem:chatViewController.navigationItem];
 }
 // SEGUE END
 @end

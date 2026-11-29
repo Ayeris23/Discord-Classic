@@ -426,7 +426,8 @@ static void DCLogAttributedStringShape(DCMessage *message,
                         previousMessage:(DCMessage *)previousMessage
                             nextMessage:(DCMessage *)nextMessage
                              tableWidth:(CGFloat)tableWidth {
-    if (!message || !message.snowflake.length || tableWidth <= 0.0f) return;
+    if (!message || !message.snowflake.length || tableWidth <= 0.0f ||
+        message.pendingUnicodeContent) return;
 
     // Attachment metadata supplies row geometry; defer only when dimensions are unknown.
     BOOL hasUnknownGeometry = NO;

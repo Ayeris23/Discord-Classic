@@ -103,6 +103,8 @@ typedef NSString DCSnowflake;
 + (NSString *)prettyTimestampForDate:(NSDate *)date;
 + (BOOL)isOriginalIPad;
 
+// Upgrade a message parsed before bundled fonts were available. Call on main.
++ (BOOL)refreshPendingUnicodeForMessage:(DCMessage *)message;
 + (DCMessage *)convertJsonMessage:(NSDictionary *)jsonMessage;
 + (DCMessage *)convertJsonMessage:(NSDictionary *)jsonMessage deferLegacyLayout:(BOOL)deferLegacyLayout;
 + (DCMessage *)convertJsonMessage:(NSDictionary *)jsonMessage

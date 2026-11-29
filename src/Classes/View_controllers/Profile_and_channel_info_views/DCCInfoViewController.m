@@ -309,7 +309,7 @@ static const CGFloat DCMemberListActionButtonHeight = 30.0f;
         }
         self.recipients = canonicalRecipients;
         self.title = channel.name;
-        self.navigationItem.title = self.title;
+        [DCInterfaceStyle setNavigationTitle:self.title forItem:self.navigationItem];
         return;
     }
 
@@ -319,7 +319,7 @@ static const CGFloat DCMemberListActionButtonHeight = 30.0f;
     self.memberListGuild = guild;
     self.memberListChannelID = channel.snowflake;
     self.title = guild.name;
-    self.navigationItem.title = self.title;
+    [DCInterfaceStyle setNavigationTitle:self.title forItem:self.navigationItem];
 
     if (changedChannel) {
         self.memberListGeneration++;

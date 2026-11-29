@@ -75,6 +75,8 @@ typedef NS_ENUM(NSInteger, DCMessageReferenceState) {
 @property (strong, nonatomic) NSDictionary *sourceJSON;
 @property (strong, nonatomic) NSString* content;
 @property (strong, nonatomic) NSAttributedString* attributedContent;
+// Retained only when parsing precedes font registration.
+@property (strong, atomic) NSAttributedString *pendingUnicodeContent;
 @property (nonatomic) CGFloat textHeight;
 @property (assign, nonatomic) NSInteger attachmentCount;
 @property (strong, nonatomic) NSMutableArray* attachments;

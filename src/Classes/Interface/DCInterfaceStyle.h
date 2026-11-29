@@ -15,6 +15,7 @@
 
 + (UIImage *)navigationBarBackgroundImage;
 + (void)applyNavigationTitleStyleToBar:(UINavigationBar *)navigationBar;
++ (void)setNavigationTitle:(NSString *)title forItem:(UINavigationItem *)item;
 + (UIImage *)primaryBarButtonBackgroundImage;
 + (UIImage *)primaryBarButtonPressedBackgroundImage;
 + (UIImage *)barButtonBackgroundImage;

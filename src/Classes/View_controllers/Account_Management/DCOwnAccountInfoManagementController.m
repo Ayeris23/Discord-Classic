@@ -72,8 +72,8 @@
     [self.navigationController.navigationBar
         setBackgroundImage:[DCInterfaceStyle navigationBarBackgroundImage]
              forBarMetrics:UIBarMetricsDefault];
-    self.navigationItem.title = [NSString
-        stringWithFormat:@"Me (%@)", DCServerCommunicator.sharedInstance.currentUserInfo.globalName];
+    [DCInterfaceStyle setNavigationTitle:[NSString
+        stringWithFormat:@"Me (%@)", DCServerCommunicator.sharedInstance.currentUserInfo.globalName] forItem:self.navigationItem];
     self.navigationItem.backBarButtonItem =
         [DCInterfaceStyle navigationBackButtonItemWithTitle:self.navigationItem.title];
     [self.doneButton setBackgroundImage:[DCInterfaceStyle primaryBarButtonBackgroundImage]

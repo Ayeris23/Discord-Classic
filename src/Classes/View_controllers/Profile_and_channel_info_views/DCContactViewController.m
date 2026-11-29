@@ -174,7 +174,7 @@
     DCUser *canonical = [DCServerCommunicator.sharedInstance userForSnowflake:self.snowflake];
     if (canonical) self.user = canonical;
     NSString *name = self.user.displayName;
-    self.navigationItem.title = name.length ? name : @"Unknown User";
+    [DCInterfaceStyle setNavigationTitle:name.length ? name : @"Unknown User" forItem:self.navigationItem];
     self.nameLabel.text = name.length ? name : @"Unknown User";
     self.handleLable.text = self.user.username ?: @"";
     self.statusIcon.image = [DCInterfaceStyle statusImageForStatus:self.user.status];

@@ -6,6 +6,7 @@
 //  Copyright (c) 2026 Ayeris All rights reserved.
 //
 
+#import "DCLabel.h"
 #import "DCChatMessageRenderer.h"
 #import "DCChatTableCell.h"
 #import "DCChatVideoAttachment.h"
@@ -289,7 +290,8 @@ static void DCConfigureForwardedCellChrome(DCChatTableCell *cell,
                 if (referenceResolved) {
                     referenceAuthorName = [reference.author displayNameInGuild:renderingGuild] ?: @"";
 
-                    CGSize nameSize = [referenceAuthorName sizeWithFont: [UIFont boldSystemFontOfSize:10.0f]];
+                    cell.referencedAuthorLabel.text = referenceAuthorName;
+                    CGSize nameSize = [DCLabel naturalSizeForLabel:cell.referencedAuthorLabel];
 
                     referenceAuthorWidth = 80.0f + nameSize.width;
 
@@ -299,7 +301,7 @@ static void DCConfigureForwardedCellChrome(DCChatTableCell *cell,
                 }
 
                 CFAbsoluteTime referenceBindStart = CFAbsoluteTimeGetCurrent();
-                cell.referencedAuthorLabel.text = referenceAuthorName;
+                if (!referenceResolved) cell.referencedAuthorLabel.text = @"";
                 cell.referencedAuthorLabel.textColor = referenceResolved
                     ? [DCInterfaceStyle roleColorForUser:reference.author
                                                  inGuild:renderingGuild]
@@ -384,7 +386,8 @@ static void DCConfigureForwardedCellChrome(DCChatTableCell *cell,
                 // Calculate natural sizes
                 CGSize timestampSize = [messageAtRowIndex.prettyTimestamp 
                     sizeWithFont:cell.timestampLabel.font];
-                CGSize nameSize = [displayName sizeWithFont:cell.authorLabel.font];
+                cell.authorLabel.text = displayName;
+                CGSize nameSize = [DCLabel naturalSizeForLabel:cell.authorLabel];
                 
                 CGFloat authorOriginX = cell.authorLabel.x;
                 CGFloat gap = 8.0; // gap between name and timestamp
@@ -403,7 +406,6 @@ static void DCConfigureForwardedCellChrome(DCChatTableCell *cell,
                 // Author label is capped to whatever space is left before the timestamp
                 CGFloat actualNameWidth = MAX(0, actualTimestampX - authorOriginX - gap);
                 
-                cell.authorLabel.text = displayName;
                 cell.authorLabel.textColor =
                     [DCInterfaceStyle roleColorForUser:messageAtRowIndex.author
                                               inGuild:renderingGuild];
