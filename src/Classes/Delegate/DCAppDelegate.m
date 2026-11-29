@@ -370,8 +370,7 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
 
             if (channel.type == DCChannelTypeDM && recipients.count == 1) {
                 DCUser *recipient = [recipients objectAtIndex:0];
-                NSString *displayName = [recipient displayName];
-                if (displayName.length) channel.name = displayName;
+                [communicator updateDirectMessageNameForChannel:channel recipient:recipient];
             }
 
             if (recipients.count > 0 && hydratedIcons < DCColdStartDMIconHydrationLimit) {
@@ -400,7 +399,12 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
     DCCacheManager *cache = [DCCacheManager sharedInstance];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
         NSDictionary *cachedUsers = [cache loadCachedUsers];
-        if (cachedUsers.count == 0) return;
+        if (cachedUsers.count == 0) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [DCServerCommunicator.sharedInstance finishCachedUserHydration];
+            });
+            return;
+        }
 
         // Give UIKit a small head start even when the archive is tiny enough to
         // decode before didFinishLaunching returns.  On old hardware the actual
@@ -409,6 +413,7 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
                        dispatch_get_main_queue(), ^{
             DCServerCommunicator *communicator = DCServerCommunicator.sharedInstance;
             [communicator mergeCachedUsers:cachedUsers];
+            [communicator finishCachedUserHydration];
             DBGLOG(@"[ColdStart] Hydrated %lu cached users after first paint",
                    (unsigned long)cachedUsers.count);
             [self relinkCachedPrivateChannelsAfterUserHydration];

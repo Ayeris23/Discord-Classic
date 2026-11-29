@@ -290,6 +290,10 @@ typedef NS_ENUM(uint64_t, DCGatewayCapabilities) {
 // durable scalar/string/dictionary fields from them.
 - (NSDictionary *)loadedUsersSnapshot;
 - (void)mergeCachedUsers:(NSDictionary *)cachedUsers;
+- (void)finishCachedUserHydration;
+- (NSDictionary *)cachedGuildProfileForUser:(DCUser *)user guildID:(NSString *)guildID;
+- (void)restoreCachedGuildProfiles:(NSDictionary *)profiles guildID:(NSString *)guildID;
+- (void)updateDirectMessageNameForChannel:(DCChannel *)channel recipient:(DCUser *)recipient;
 - (DCRole *)roleForSnowflake:(NSString *)snowflake;
 - (void)setRole:(DCRole *)role forSnowflake:(NSString *)snowflake;
 - (DCEmoji *)emojiForSnowflake:(NSString *)snowflake;

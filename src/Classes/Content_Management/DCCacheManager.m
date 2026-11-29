@@ -12,6 +12,7 @@
 #import "DCUser.h"
 #import "DCMessage.h"
 #import "DCChannel.h"
+#import "DCGuild.h"
 #import "DCChannelWindow.h"
 #import "DCServerCommunicator.h"
 #import "DCTools.h"
@@ -481,6 +482,7 @@ static const NSUInteger DCMessageWindowMessageLimit = 80;
     if (!window.channelSnowflake.length) return nil;
 
     NSMutableDictionary *recordsBySnowflake = [NSMutableDictionary dictionary];
+    NSMutableDictionary *messagesBySnowflake = [NSMutableDictionary dictionary];
     for (DCMessage *message in window.messages) {
         NSDictionary *record = [self persistentRecordForMessage:message];
         NSDictionary *json = [record objectForKey:@"json"];
@@ -498,6 +500,7 @@ static const NSUInteger DCMessageWindowMessageLimit = 80;
         }
 
         [recordsBySnowflake setObject:record forKey:messageID];
+        [messagesBySnowflake setObject:message forKey:messageID];
     }
 
     NSArray *records = [[recordsBySnowflake allValues]
@@ -514,7 +517,30 @@ static const NSUInteger DCMessageWindowMessageLimit = 80;
                         DCMessageWindowMessageLimit)];
     }
 
-    return @{
+    DCServerCommunicator *communicator = DCServerCommunicator.sharedInstance;
+    DCChannel *channel = [communicator.channels objectForKey:window.channelSnowflake];
+    if (!channel && [communicator.selectedChannel.snowflake isEqualToString:window.channelSnowflake])
+        channel = communicator.selectedChannel;
+    NSString *guildID = channel.parentGuild.snowflake;
+    NSMutableDictionary *profiles = [NSMutableDictionary dictionary];
+    if (guildID.length) {
+        NSMutableSet *seen = [NSMutableSet set];
+        for (NSDictionary *record in records) {
+            DCMessage *message = [messagesBySnowflake objectForKey:
+                DCCacheMessageIDFromJSON([record objectForKey:@"json"])];
+            for (DCUser *author in @[message.author ?: (id)[NSNull null],
+                                     message.referencedMessage.author ?: (id)[NSNull null]]) {
+                if (![author isKindOfClass:[DCUser class]] || !author.snowflake.length ||
+                    [seen containsObject:author.snowflake]) continue;
+                [seen addObject:author.snowflake];
+                DCUser *canonical = [communicator userForSnowflake:author.snowflake] ?: author;
+                NSDictionary *profile = [communicator cachedGuildProfileForUser:canonical guildID:guildID];
+                if (profile) [profiles setObject:profile forKey:author.snowflake];
+            }
+        }
+    }
+
+    NSMutableDictionary *root = [NSMutableDictionary dictionaryWithDictionary:@{
         @"version" : [NSNumber numberWithInteger:DCMessageWindowCacheVersion],
         @"channelID" : window.channelSnowflake,
         @"messages" : records,
@@ -523,7 +549,12 @@ static const NSUInteger DCMessageWindowMessageLimit = 80;
         @"hasMoreAfter" : [NSNumber numberWithBool:window.hasMoreAfter],
         @"savedContentOffsetY" : [NSNumber numberWithDouble:window.savedContentOffsetY],
         @"hasSavedContentOffset" : [NSNumber numberWithBool:window.hasSavedContentOffset]
-    };
+    }];
+    if (profiles.count) {
+        [root setObject:guildID forKey:@"memberGuildID"];
+        [root setObject:[NSDictionary dictionaryWithDictionary:profiles] forKey:@"memberProfiles"];
+    }
+    return root;
 }
 
 - (void)pruneMessageWindowCacheDirectory {
@@ -695,6 +726,33 @@ static const NSUInteger DCMessageWindowMessageLimit = 80;
                   channelSnowflake,
                   (unsigned long)rawRecordCount,
                   (unsigned long)availableRecordCount);
+        }
+
+        NSString *memberGuildID = [root objectForKey:@"memberGuildID"];
+        NSDictionary *profiles = [root objectForKey:@"memberProfiles"];
+        if ([memberGuildID isKindOfClass:[NSString class]] &&
+            [memberGuildID isEqualToString:contextChannel.parentGuild.snowflake] &&
+            [profiles isKindOfClass:[NSDictionary class]]) {
+            NSMutableDictionary *visibleProfiles = [NSMutableDictionary dictionary];
+            for (NSDictionary *record in records) {
+                NSDictionary *json = [record objectForKey:@"json"];
+                id reference = [json objectForKey:@"referenced_message"];
+                for (id entry in @[json, reference ?: (id)[NSNull null]]) {
+                    if (![entry isKindOfClass:[NSDictionary class]]) continue;
+                    id author = [entry objectForKey:@"author"];
+                    if (![author isKindOfClass:[NSDictionary class]]) continue;
+                    id userID = [author objectForKey:@"id"];
+                    if (![userID isKindOfClass:[NSString class]]) continue;
+                    id profile = [profiles objectForKey:userID];
+                    if ([profile isKindOfClass:[NSDictionary class]])
+                        [visibleProfiles setObject:profile forKey:userID];
+                }
+            }
+            void (^restoreProfiles)(void) = ^{
+                [DCServerCommunicator.sharedInstance restoreCachedGuildProfiles:visibleProfiles guildID:memberGuildID];
+            };
+            if ([NSThread isMainThread]) restoreProfiles();
+            else dispatch_sync(dispatch_get_main_queue(), restoreProfiles);
         }
 
         CFAbsoluteTime conversionStart = CFAbsoluteTimeGetCurrent();
@@ -1219,6 +1277,8 @@ static const NSInteger DCUserCacheVersion = 1;
 
     if (user.username)           [record setObject:user.username forKey:@"username"];
     if (user.globalName)         [record setObject:user.globalName forKey:@"globalName"];
+    if (user.relationshipNickname.length)
+        [record setObject:user.relationshipNickname forKey:@"relationshipNickname"];
     if (user.avatarID && (id)user.avatarID != [NSNull null])
         [record setObject:user.avatarID forKey:@"avatar"];
     if (user.avatarDecorationID && (id)user.avatarDecorationID != [NSNull null])
@@ -1259,6 +1319,9 @@ static const NSInteger DCUserCacheVersion = 1;
 
     value = [record objectForKey:@"globalName"];
     if ([value isKindOfClass:[NSString class]]) user.globalName = value;
+
+    value = [record objectForKey:@"relationshipNickname"];
+    if ([value isKindOfClass:[NSString class]]) user.relationshipNickname = value;
 
     value = [record objectForKey:@"avatar"];
     if ([value isKindOfClass:[NSString class]]) user.avatarID = value;

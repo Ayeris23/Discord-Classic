@@ -18,6 +18,17 @@
 @end
 
 @implementation DCNavigationTitleLabel
+- (void)drawTextInRect:(CGRect)rect {
+    CGContextRef context = UIGraphicsGetCurrentContext();
+    if (!context) {
+        [super drawTextInRect:rect];
+        return;
+    }
+    CGContextSaveGState(context);
+    CGContextTranslateCTM(context, 0.0f, -1.0f);
+    [super drawTextInRect:rect];
+    CGContextRestoreGState(context);
+}
 @end
 
 static UIFont *DCNavigationTitleFont(void) {
@@ -43,16 +54,22 @@ static UIFont *DCNavigationTitleFont(void) {
 
 + (void)setNavigationTitle:(NSString *)title forItem:(UINavigationItem *)item {
     if (!item) return;
-    item.title = title;
+    BOOL titleChanged = !(item.title == title || [item.title isEqualToString:title]);
     BOOL ownTitleView = [item.titleView isKindOfClass:[DCNavigationTitleLabel class]];
+    if (titleChanged) item.title = title;
     if (item.titleView && !ownTitleView) return;
     if (![DCLabel textNeedsCascade:title] || [[NSUserDefaults standardUserDefaults] boolForKey:@"hackyMode"]) {
         if (ownTitleView) item.titleView = nil;
         return;
     }
 
-    DCNavigationTitleLabel *label = ownTitleView ? (DCNavigationTitleLabel *)item.titleView :
-        [[DCNavigationTitleLabel alloc] initWithFrame:CGRectZero];
+    DCNavigationTitleLabel *existing = ownTitleView ? (DCNavigationTitleLabel *)item.titleView : nil;
+    if ([existing.text isEqualToString:title]) return;
+
+    // Give a new title view to UIKit only when its content changes. UIKit owns
+    // the frame of an installed title view, including its position in the bar.
+    DCNavigationTitleLabel *label = [[DCNavigationTitleLabel alloc] initWithFrame:CGRectZero];
+    label.clipsToBounds = YES;
     label.backgroundColor = [UIColor clearColor];
     label.font = DCNavigationTitleFont();
     label.textColor = [UIColor whiteColor];

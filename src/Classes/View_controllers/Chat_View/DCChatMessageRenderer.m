@@ -204,7 +204,9 @@ static void DCConfigureForwardedCellChrome(DCChatTableCell *cell,
              * markdown/layout/image attachment rebuild.
              */
             if (sameMessage && sameLayout && !isReplyTarget && !isEditTarget) {
-                cell.profileImage.image = [context avatarImageForUser:messageAtRowIndex.author];
+                UIImage *authorAvatar = [context avatarImageForUser:messageAtRowIndex.author];
+                if (authorAvatar.size.width > 0.0f || !cell.profileImage.image)
+                    cell.profileImage.image = authorAvatar;
 
                 DCGuild *guild =
                     renderingGuild;
@@ -217,8 +219,10 @@ static void DCConfigureForwardedCellChrome(DCChatTableCell *cell,
                 }
 
                 if (messageAtRowIndex.referencedMessage) {
-                    cell.referencedProfileImage.image =
+                    UIImage *referenceAvatar =
                         [context avatarImageForUser:messageAtRowIndex.referencedMessage.author];
+                    if (!referenceResolved || referenceAvatar.size.width > 0.0f || !cell.referencedProfileImage.image)
+                        cell.referencedProfileImage.image = referenceResolved ? referenceAvatar : nil;
 
                     if (layout.hasReference) {
                         cell.referencedAuthorLabel.text =
@@ -499,7 +503,8 @@ static void DCConfigureForwardedCellChrome(DCChatTableCell *cell,
             cellPerfContentEnd = CFAbsoluteTimeGetCurrent();
             cellPerfPostContentStart = CFAbsoluteTimeGetCurrent();
             UIImage *authorAvatar = [context avatarImageForUser:messageAtRowIndex.author];
-            if (cell.profileImage.image != authorAvatar) {
+            if (cell.profileImage.image != authorAvatar &&
+                (!sameMessage || authorAvatar.size.width > 0.0f || !cell.profileImage.image)) {
                 cell.profileImage.image = authorAvatar;
             }
             if (cell.profileImage.gestureRecognizers.count == 0) {

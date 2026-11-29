@@ -1985,8 +1985,7 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
 
             if (referencesUser) {
                 if (buddy) {
-                    NSString *displayName = [buddy displayName];
-                    if (displayName.length) channel.name = displayName;
+                    [DCServerCommunicator.sharedInstance updateDirectMessageNameForChannel:channel recipient:buddy];
                 }
                 [matchingRows addObject:[NSIndexPath indexPathForRow:row inSection:0]];
             }
@@ -2774,13 +2773,8 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
                 [cell setNeedsLayout];
                 DCUser *buddy = [self directMessageBuddyForChannel:channelAtRowIndex];
                 if (buddy) {
-                    NSString *displayName = [buddy displayName];
-                    if (displayName.length) {
-                        channelAtRowIndex.name = displayName;
-                        cell.nameLabel.text = displayName;
-                    } else {
-                        cell.nameLabel.text = channelAtRowIndex.name;
-                    }
+                    [DCServerCommunicator.sharedInstance updateDirectMessageNameForChannel:channelAtRowIndex recipient:buddy];
+                    cell.nameLabel.text = channelAtRowIndex.name;
 
                     // Visible DM rows should be able to finish their own avatar
                     // hydration. Cold start intentionally warms only a small

@@ -127,7 +127,6 @@ typedef NS_OPTIONS(NSUInteger, DCReadyUserCommitFields) {
 @property (strong, nonatomic) NSString *globalName;
 @property (strong, nonatomic) NSString *avatarID;
 @property (strong, nonatomic) NSString *avatarDecorationID;
-@property (strong, nonatomic) NSString *relationshipNickname;
 @property (assign, nonatomic) NSInteger discriminator;
 @property (assign, nonatomic) DCUserStatus status;
 @property (assign, nonatomic) DCReadyUserCommitFields fields;
@@ -165,6 +164,8 @@ typedef struct {
 @interface DCServerCommunicator ()
 @property (nonatomic, assign) BOOL hasImportedReadStateThisProcess;
 @property (nonatomic, assign) NSUInteger readyCommitGeneration;
+@property (atomic, copy) NSDictionary *readyRelationshipNicknames;
+@property (nonatomic, assign) BOOL cachedUserHydrationComplete;
 @end
 
 @interface DCServerCommunicator (ReadyReconcilePrivate)
@@ -833,6 +834,12 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
 
 - (void)setUser:(DCUser *)user forSnowflake:(NSString *)snowflake {
     if (!snowflake || !user) return;
+    NSDictionary *nicknames = self.readyRelationshipNicknames;
+    if (nicknames) {
+        NSString *nickname = [nicknames objectForKey:snowflake];
+        if (!DCEqualOptionalStrings(user.relationshipNickname, nickname))
+            user.relationshipNickname = nickname;
+    }
     if (readyBulkCacheThread == [NSThread currentThread] && readyBulkUsers) {
         [readyBulkUsers setObject:user forKey:snowflake];
         return;
@@ -992,6 +999,83 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     }
 }
 
+- (NSDictionary *)cachedGuildProfileForUser:(DCUser *)user guildID:(NSString *)guildID {
+    if (!user.snowflake.length || !guildID.length) return nil;
+    NSString *key = DCGuildMemberResolutionKey(guildID, user.snowflake);
+    BOOL knownNickname, knownAvatar, knownDecoration;
+    @synchronized(self) {
+        knownNickname = [self.liveResolvedGuildNicknameKeys containsObject:key];
+        knownAvatar = [self.liveResolvedGuildAvatarKeys containsObject:key];
+        knownDecoration = [self.liveResolvedGuildDecorationKeys containsObject:key];
+    }
+    NSMutableDictionary *profile = [NSMutableDictionary dictionary];
+    @synchronized(user) {
+        NSString *nickname = [user.guildNicknames objectForKey:guildID];
+        NSString *avatar = [user.guildAvatarIDs objectForKey:guildID];
+        NSString *decoration = [user.guildAvatarDecorationIDs objectForKey:guildID];
+        NSArray *roles = [user.guildRoleIDs objectForKey:guildID];
+        if (nickname.length) [profile setObject:nickname forKey:@"nick"];
+        else if (knownNickname) [profile setObject:[NSNull null] forKey:@"nick"];
+        if (avatar.length) [profile setObject:avatar forKey:@"avatar"];
+        else if (knownAvatar) [profile setObject:[NSNull null] forKey:@"avatar"];
+        if (decoration.length)
+            [profile setObject:@{@"asset": decoration} forKey:@"avatar_decoration_data"];
+        else if (knownDecoration)
+            [profile setObject:[NSNull null] forKey:@"avatar_decoration_data"];
+        if ([roles isKindOfClass:[NSArray class]])
+            [profile setObject:[roles copy] forKey:@"roles"];
+    }
+    return profile.count ? [NSDictionary dictionaryWithDictionary:profile] : nil;
+}
+
+- (void)restoreCachedGuildProfiles:(NSDictionary *)profiles guildID:(NSString *)guildID {
+    if (![profiles isKindOfClass:[NSDictionary class]] || !guildID.length) return;
+    for (NSString *userID in profiles) {
+        if (![userID isKindOfClass:[NSString class]] || !userID.length) continue;
+        NSDictionary *profile = [profiles objectForKey:userID];
+        if (![profile isKindOfClass:[NSDictionary class]]) continue;
+        DCUser *user = [self userForSnowflake:userID];
+        if (!user) {
+            user = [DCUser new];
+            user.snowflake = userID;
+            [self setUser:user forSnowflake:userID];
+        }
+        [self applyGuildProfileFromMember:profile toUser:user guildID:guildID authoritative:NO];
+
+        // A cached explicit removal is a baseline, not a live update. Do not
+        // resurrect older message fields, and never clear a populated profile.
+        NSString *key = DCGuildMemberResolutionKey(guildID, userID);
+        BOOL absentNickname, absentAvatar, absentDecoration;
+        @synchronized(user) {
+            absentNickname = ![user.guildNicknames objectForKey:guildID];
+            absentAvatar = ![user.guildAvatarIDs objectForKey:guildID];
+            absentDecoration = ![user.guildAvatarDecorationIDs objectForKey:guildID];
+        }
+        @synchronized(self) {
+            if (absentNickname && [profile objectForKey:@"nick"] == [NSNull null])
+                [self.liveResolvedGuildNicknameKeys addObject:key];
+            if (absentAvatar && [profile objectForKey:@"avatar"] == [NSNull null])
+                [self.liveResolvedGuildAvatarKeys addObject:key];
+            if (absentDecoration && [profile objectForKey:@"avatar_decoration_data"] == [NSNull null])
+                [self.liveResolvedGuildDecorationKeys addObject:key];
+        }
+    }
+}
+
+- (void)finishCachedUserHydration {
+    self.cachedUserHydrationComplete = YES;
+}
+
+- (void)updateDirectMessageNameForChannel:(DCChannel *)channel recipient:(DCUser *)recipient {
+    if (!channel || channel.type != DCChannelTypeDM || !recipient) return;
+    // Until cached identities or READY relationships arrive, an existing DM
+    // name is a better baseline than an incomplete message-author identity.
+    if (channel.name.length && !recipient.relationshipNickname.length &&
+        !self.cachedUserHydrationComplete && !self.readyRelationshipNicknames) return;
+    NSString *name = [recipient displayName];
+    if (name.length && ![channel.name isEqualToString:name]) channel.name = name;
+}
+
 - (void)mergeCachedUsers:(NSDictionary *)cachedUsers {
     if (![cachedUsers isKindOfClass:[NSDictionary class]] || cachedUsers.count == 0)
         return;
@@ -1007,16 +1091,28 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
             continue;
 
         pthread_rwlock_wrlock(&DCUserRegistryLock);
-        DCUser *existing = [self.loadedUsers objectForKey:snowflake];
+        BOOL bulkActive = readyBulkCacheThread == [NSThread currentThread] && readyBulkUsers;
+        DCUser *existing = bulkActive ? [readyBulkUsers objectForKey:snowflake] : nil;
+        if (!existing) existing = [self.loadedUsers objectForKey:snowflake];
+        NSDictionary *nicknames = self.readyRelationshipNicknames;
+        if (nicknames) cached.relationshipNickname = [nicknames objectForKey:snowflake];
         if (!existing) {
             // No live identity object exists yet, so the cached status is the
             // best available resumable baseline.
             [self.loadedUsers setObject:cached forKey:snowflake];
+            if (bulkActive) [readyBulkUsers setObject:cached forKey:snowflake];
             pthread_rwlock_unlock(&DCUserRegistryLock);
             continue;
         }
 
+        if (bulkActive) [readyBulkUsers setObject:existing forKey:snowflake];
         BOOL changed = NO;
+        NSString *nickname = nicknames ? [nicknames objectForKey:snowflake] :
+            (existing.relationshipNickname ?: cached.relationshipNickname);
+        if (!DCEqualOptionalStrings(existing.relationshipNickname, nickname)) {
+            existing.relationshipNickname = nickname;
+            changed = YES;
+        }
         BOOL placeholderName =
             !existing.username.length ||
             [existing.username isEqualToString:@"Unknown User"];
@@ -1028,7 +1124,7 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
             existing.username = cached.username;
             changed = YES;
         }
-        if (placeholderGlobalName && cached.globalName.length) {
+        if (!existing.globalNameResolved && placeholderGlobalName && cached.globalName.length) {
             existing.globalName = cached.globalName;
             changed = YES;
         }
@@ -1278,8 +1374,10 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
 
     if (commit.fields & DCReadyUserCommitHasUsername)
         user.username = commit.username;
-    if (commit.fields & DCReadyUserCommitHasGlobalName)
+    if (commit.fields & DCReadyUserCommitHasGlobalName) {
         user.globalName = commit.globalName;
+        user.globalNameResolved = YES;
+    }
 
     if (commit.fields & DCReadyUserCommitHasAvatarID) {
         NSString *oldAvatarID = [user.avatarID isKindOfClass:[NSString class]] ? (NSString *)user.avatarID : nil;
@@ -1322,7 +1420,6 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
         user.guildAvatarDecorationIDs = [NSMutableDictionary dictionary];
     if (!user.guildRoleIDs)
         user.guildRoleIDs = [NSMutableDictionary dictionary];
-    if (commit.relationshipNickname.length) user.globalName = commit.relationshipNickname;
 
     [self setUser:user forSnowflake:commit.snowflake];
     return user;
@@ -1387,9 +1484,6 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
                 }
                 [userCommitsByID setObject:commit forKey:userID];
             }
-            id nickname = [relationship objectForKey:@"nickname"];
-            if ([nickname isKindOfClass:[NSString class]] && [(NSString *)nickname length])
-                commit.relationshipNickname = nickname;
         }
     }
 
@@ -1780,6 +1874,23 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     [self beginReadyBulkEntityCache];
 
     CFAbsoluteTime readyUsersStarted = CFAbsoluteTimeGetCurrent();
+    NSArray *relationships = [d objectForKey:@"relationships"];
+    if ([relationships isKindOfClass:[NSArray class]]) {
+        NSMutableDictionary *nicknames = [NSMutableDictionary dictionary];
+        for (NSDictionary *relationship in relationships) {
+            if (![relationship isKindOfClass:[NSDictionary class]]) continue;
+            id userID = [relationship objectForKey:@"id"];
+            if (![userID isKindOfClass:[NSString class]]) {
+                id rawUser = [relationship objectForKey:@"user"];
+                userID = [rawUser isKindOfClass:[NSDictionary class]] ? [rawUser objectForKey:@"id"] : nil;
+            }
+            id nickname = [relationship objectForKey:@"nickname"];
+            if ([userID isKindOfClass:[NSString class]] && [userID length] &&
+                [nickname isKindOfClass:[NSString class]] && [nickname length])
+                [nicknames setObject:nickname forKey:userID];
+        }
+        self.readyRelationshipNicknames = nicknames;
+    }
     NSDictionary *preparedUserCommits = [preparedHints objectForKey:@"user_commits"];
     NSSet *preparedLivePresenceIDs = [preparedHints objectForKey:@"live_presence_ids"];
     if ([preparedUserCommits isKindOfClass:[NSDictionary class]]) {
@@ -1796,15 +1907,14 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
             }
         }
 
-        NSArray *relationships = [d objectForKey:@"relationships"];
-        for (NSDictionary *relationship in relationships) {
-            NSString *friendNick = [relationship objectForKey:@"nickname"];
-            NSString *userId = [relationship valueForKeyPath:@"id"];
-            if (!friendNick || (NSNull *)friendNick == [NSNull null] || friendNick.length == 0)
-                continue;
-            DCUser *user = [self userForSnowflake:userId];
-            if (!user) user = [DCTools convertJsonUser:[relationship objectForKey:@"user"] cache:YES];
-            user.globalName = friendNick;
+        if ([relationships isKindOfClass:[NSArray class]]) {
+            for (NSDictionary *relationship in relationships) {
+                if (![relationship isKindOfClass:[NSDictionary class]]) continue;
+                id rawUser = [relationship objectForKey:@"user"];
+                if ([rawUser isKindOfClass:[NSDictionary class]] &&
+                    ![self userForSnowflake:[rawUser objectForKey:@"id"]])
+                    [DCTools convertJsonUser:rawUser cache:YES];
+            }
         }
 
         NSDictionary *merged_presences = [d objectForKey:@"merged_presences"];
@@ -1832,6 +1942,13 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
             }
         }
     }
+    // READY relationships are authoritative even for users absent from the
+    // user payload. Clear removed nicknames before reconciling DM names.
+    NSDictionary *nicknames = self.readyRelationshipNicknames;
+    if (nicknames) {
+        for (DCUser *user in [readyBulkUsers allValues])
+            user.relationshipNickname = [nicknames objectForKey:user.snowflake];
+    }
     CFTimeInterval readyUsersElapsed = CFAbsoluteTimeGetCurrent() - readyUsersStarted;
 
     CFAbsoluteTime readyPrivateStarted = CFAbsoluteTimeGetCurrent();
@@ -1850,9 +1967,8 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     // Refresh DM channel names with updated friend nicknames
     NSArray *channelSnapshot = [privateGuild channelsSnapshot];
     for (DCChannel *channel in channelSnapshot) {
-        if (channel.recipients.count == 1) {
-            DCUser *recipient = channel.recipients.firstObject;
-            channel.name = [recipient displayName];
+        if (channel.type == DCChannelTypeDM && channel.recipients.count == 1) {
+            [self updateDirectMessageNameForChannel:channel recipient:channel.recipients.firstObject];
         } else if (channel.recipients.count > 1) {
             if (!channel.name || channel.name.length == 0) {
                 NSMutableString *fullChannelName = [@"" mutableCopy];
@@ -2243,8 +2359,7 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
             id rawName = [payload objectForKey:@"name"];
             if (![rawName isKindOfClass:[NSString class]] || [(NSString *)rawName length] == 0) {
                 if (channel.type == DCChannelTypeDM && channel.recipients.count == 1) {
-                    NSString *name = [[channel.recipients objectAtIndex:0] displayName];
-                    if (name.length) channel.name = name;
+                    [self updateDirectMessageNameForChannel:channel recipient:[channel.recipients objectAtIndex:0]];
                 } else if (channel.type == DCChannelTypeGroupDM && channel.recipients.count) {
                     NSMutableArray *names = [NSMutableArray array];
                     for (DCUser *recipient in channel.recipients) {
@@ -3509,11 +3624,6 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
             channel.parentID = [value isKindOfClass:[NSString class]] ? value : nil;
         }
 
-        if ([d objectForKey:@"name"] != nil) {
-            value = [d objectForKey:@"name"];
-            channel.name = [value isKindOfClass:[NSString class]] ? value : nil;
-        }
-
         if ([d objectForKey:@"last_message_id"] != nil) {
             value = [d objectForKey:@"last_message_id"];
             channel.lastMessageId = [value isKindOfClass:[NSString class]] ? value : nil;
@@ -3522,6 +3632,12 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
         value = [d objectForKey:@"type"];
         if ([value respondsToSelector:@selector(integerValue)])
             channel.type = (DCChannelType)[value integerValue];
+
+        if ([d objectForKey:@"name"] != nil) {
+            value = [d objectForKey:@"name"];
+            NSString *name = [value isKindOfClass:[NSString class]] ? value : nil;
+            if (channel.type != DCChannelTypeDM || name.length) channel.name = name;
+        }
 
         value = [d objectForKey:@"position"];
         if ([value respondsToSelector:@selector(integerValue)])
@@ -3590,8 +3706,7 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     // 1:1 DMs have no explicit name. Keep their label tied to the canonical
     // user so a restored/updated display name appears without another fetch.
     if (channel.type == DCChannelTypeDM && channel.recipients.count == 1) {
-        NSString *displayName = [[channel.recipients objectAtIndex:0] displayName];
-        if (displayName.length > 0) channel.name = displayName;
+        [self updateDirectMessageNameForChannel:channel recipient:[channel.recipients objectAtIndex:0]];
     } else if (channel.type == DCChannelTypeGroupDM && channel.name.length == 0
                && channel.recipients.count > 0) {
         NSMutableArray *names = [NSMutableArray array];
@@ -4306,10 +4421,8 @@ typedef struct {
         // statuses may be shown while READY is in flight, but only presence
         // dispatches received after this point count as live for merge ordering.
         self.livePresenceUserIDs = [NSMutableSet set];
-        self.liveResolvedGuildNicknameKeys = [NSMutableSet set];
-        self.liveResolvedGuildAvatarKeys = [NSMutableSet set];
-        self.liveResolvedGuildDecorationKeys = [NSMutableSet set];
-
+        // Guild identity remains valid until an authoritative member update
+        // changes it, including explicit removals from previous sessions.
         [self sendJSON:@{
             @"op" : @(DCGatewayOpCodeIdentify),
             @"d" : @{
@@ -5629,6 +5742,8 @@ typedef struct {
     [self prepareForLogout];
 
     self.currentUserInfo     = nil;
+    self.readyRelationshipNicknames = nil;
+    self.cachedUserHydrationComplete = NO;
     self.guilds              = nil;
     self.channels            = nil;
     pthread_rwlock_wrlock(&DCUserRegistryLock);

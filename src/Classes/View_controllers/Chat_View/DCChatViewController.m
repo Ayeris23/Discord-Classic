@@ -80,6 +80,7 @@
 @end
 
 @interface DCChatViewController () <DCTypingIndicatorViewDelegate, DCChatMessageRenderingContext, DCChatLookupViewDelegate>
+- (void)refreshVisibleMemberIdentityForUser:(DCUser *)updatedUser;
 @property (nonatomic, readonly) NSMutableArray *messages;
 @property (strong, nonatomic) DCMessageLayoutBuilder *messageLayoutBuilder;
 @property (nonatomic, strong) DCChannelWindow *currentWindow;
@@ -3324,6 +3325,10 @@ static dispatch_queue_t chat_presentation_queue;
     [self invalidatePendingMessageLoads];
     self.unreadEntryStateVerified = YES;
     [self activateSelectedChannel];
+    [self refreshVisibleMemberIdentityForUser:nil];
+    if (DCServerCommunicator.sharedInstance.readyReadStateAvailable && self.currentWindow &&
+        !self.readOnlyMessageListMode)
+        [[DCMessageStore sharedInstance] scheduleCheckpointForWindow:self.currentWindow];
     [self acknowledgeNewestMessageIfFollowingLiveTail];
 }
 
@@ -3841,43 +3846,18 @@ static dispatch_queue_t chat_presentation_queue;
 
 - (void)handleReloadUser:(NSNotification *)notification {
     assertMainThread();
-    if (!self.chatTableView) return;
-
     DCUser *user = notification.object;
-    DCGuild *renderingGuild = [self messageRenderingGuild];
-    for (int i = 0; i < self.messages.count; i++) {
-        DCMessage *message = [self.messages objectAtIndex:i];
-        BOOL authorMatches = [message.author.snowflake isEqualToString:user.snowflake];
-        BOOL refAuthorMatches = [message.referencedMessage.author.snowflake isEqualToString:user.snowflake];
-        if (!authorMatches && !refAuthorMatches) continue;
-
-        NSIndexPath *indexPath = [NSIndexPath indexPathForRow:[self rowForModelIndex:i] inSection:0];
-        DCChatTableCell *cell = (DCChatTableCell *)[self.chatTableView cellForRowAtIndexPath:indexPath];
-        if (!cell) {
-            continue;
-        }
-        if (authorMatches) {
-            cell.profileImage.image = [self avatarImageForUser:user];
-
-            DCMessageLayout *layout = [self layoutForModelIndex:i];
-            if (!layout.grouped) {
-                NSString *displayName = [user displayNameInGuild:
-                    renderingGuild];
-                if (displayName) {
-                    cell.authorLabel.text = displayName;
-                    cell.authorLabel.textColor =
-                        [DCInterfaceStyle roleColorForUser:user
-                                                  inGuild:renderingGuild];
-                }
-            }
-        }
-        if (refAuthorMatches) {
-            cell.referencedProfileImage.image = [self avatarImageForUser:user];
-            cell.referencedAuthorLabel.textColor =
-                [DCInterfaceStyle roleColorForUser:user
-                                          inGuild:renderingGuild];
-        }
+    if (![user isKindOfClass:[DCUser class]]) return;
+    DCServerCommunicator *communicator = DCServerCommunicator.sharedInstance;
+    DCChannel *channel = communicator.selectedChannel;
+    if (channel.type == DCChannelTypeDM && user.snowflake.length &&
+        ([channel.recipientIDs containsObject:user.snowflake] ||
+         [[[channel.recipients firstObject] snowflake] isEqualToString:user.snowflake])) {
+        [communicator updateDirectMessageNameForChannel:channel recipient:user];
+        if (![self.navigationItem.title isEqualToString:channel.name])
+            [self refreshSelectedChannelChrome];
     }
+    [self refreshVisibleMemberIdentityForUser:user];
 }
 
 - (BOOL)chatMediaSubviewShouldBeResident:(UIView *)subview {
@@ -4643,19 +4623,16 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         return;
     }
 
-    DCChannel *selectedChannel = DCServerCommunicator.sharedInstance.selectedChannel;
-    if (!self.chatTableView || !self.currentWindow || self.messages.count == 0 ||
-        !selectedChannel.snowflake.length ||
-        ![self.currentWindow.channelSnowflake isEqualToString:selectedChannel.snowflake]) {
+    if ([notification.object isKindOfClass:[DCGuild class]] &&
+        ![[(DCGuild *)notification.object snowflake] isEqualToString:[self messageRenderingGuild].snowflake])
         return;
-    }
+    [self refreshVisibleMemberIdentityForUser:nil];
+}
 
-    if ([notification.object isKindOfClass:[DCGuild class]]) {
-        DCGuild *updatedGuild = (DCGuild *)notification.object;
-        if (![updatedGuild.snowflake isEqualToString:selectedChannel.parentGuild.snowflake]) {
-            return;
-        }
-    }
+- (void)refreshVisibleMemberIdentityForUser:(DCUser *)updatedUser {
+    if (!self.chatTableView || !self.currentWindow || !self.messages.count) return;
+    DCChannel *channel = [self messageRenderingChannel];
+    if (![self.currentWindow.channelSnowflake isEqualToString:channel.snowflake]) return;
 
     /*
      * IMPORTANT:
@@ -4675,7 +4652,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     CFAbsoluteTime refreshStart = CFAbsoluteTimeGetCurrent();
     NSUInteger refreshed = 0;
 
-    DCGuild *guild = selectedChannel.parentGuild;
+    DCGuild *guild = channel.parentGuild;
+    BOOL identityChanged = NO;
 
     NSArray *visiblePaths = [self.chatTableView indexPathsForVisibleRows];
     for (NSIndexPath *indexPath in visiblePaths) {
@@ -4687,7 +4665,26 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         DCMessage *message = self.messages[modelIndex];
         DCChatTableCell *cell =
             (DCChatTableCell *)[self.chatTableView cellForRowAtIndexPath:indexPath];
-        if (!cell) continue;
+        if (!cell || ![cell.messageSnowflake isEqualToString:message.snowflake]) continue;
+        BOOL authorMatches = !updatedUser || [message.author.snowflake isEqualToString:updatedUser.snowflake];
+        BOOL referenceMatches = !updatedUser || [message.referencedMessage.author.snowflake isEqualToString:updatedUser.snowflake];
+        if (!authorMatches && !referenceMatches) continue;
+        if (authorMatches && message.author) {
+            [self ensureAvatarForUser:message.author];
+            UIImage *avatar = [self avatarImageForUser:message.author];
+            if (avatar.size.width > 0.0f || !cell.profileImage.image) {
+                if (avatar.size.width > 0.0f && cell.profileImage.image != avatar) identityChanged = YES;
+                cell.profileImage.image = avatar;
+            }
+        }
+        if (referenceMatches && message.referencedMessage.author) {
+            [self ensureAvatarForUser:message.referencedMessage.author];
+            UIImage *avatar = [self avatarImageForUser:message.referencedMessage.author];
+            if (avatar.size.width > 0.0f || !cell.referencedProfileImage.image) {
+                if (avatar.size.width > 0.0f && cell.referencedProfileImage.image != avatar) identityChanged = YES;
+                cell.referencedProfileImage.image = avatar;
+            }
+        }
 
         DCMessageLayout *layout = cell.configuredLayout;
         if (!layout) {
@@ -4696,8 +4693,11 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             layout = [self layoutForModelIndex:modelIndex];
         }
 
-        if (!layout.grouped && message.author) {
+        if (authorMatches && !layout.grouped && message.author) {
             NSString *displayName = [message.author displayNameInGuild:guild] ?: @"";
+            UIColor *color = [DCInterfaceStyle roleColorForUser:message.author inGuild:guild];
+            if (![cell.authorLabel.text isEqualToString:displayName] ||
+                ![cell.authorLabel.textColor isEqual:color]) identityChanged = YES;
             CGSize timestampSize = [message.prettyTimestamp sizeWithFont:cell.timestampLabel.font];
             cell.authorLabel.text = displayName;
             CGSize nameSize = [DCLabel naturalSizeForLabel:cell.authorLabel];
@@ -4711,7 +4711,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             CGFloat actualTimestampX = MIN(naturalTimestampX, maxTimestampX);
             CGFloat actualNameWidth = MAX(0.0f, actualTimestampX - authorOriginX - gap);
 
-            cell.authorLabel.textColor = [DCInterfaceStyle roleColorForUser:message.author inGuild:guild];
+            cell.authorLabel.textColor = color;
             cell.authorLabel.frame = CGRectMake(authorOriginX,
                                                  cell.authorLabel.y,
                                                  actualNameWidth,
@@ -4722,13 +4722,16 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
                                                     cell.timestampLabel.height);
         }
 
-        if (layout.hasReference &&
+        if (referenceMatches && layout.hasReference &&
             message.referencedMessage &&
             message.referencedMessage.author) {
             DCMessage *reference = message.referencedMessage;
             NSString *referenceAuthorName =
                 [reference.author displayNameInGuild:guild] ?: @"";
 
+            UIColor *color = [DCInterfaceStyle roleColorForUser:reference.author inGuild:guild];
+            if (![cell.referencedAuthorLabel.text isEqualToString:referenceAuthorName] ||
+                ![cell.referencedAuthorLabel.textColor isEqual:color]) identityChanged = YES;
             cell.referencedAuthorLabel.text = referenceAuthorName;
             CGSize nameSize = [DCLabel naturalSizeForLabel:cell.referencedAuthorLabel];
             CGFloat referenceAuthorWidth = 80.0f + nameSize.width;
@@ -4737,8 +4740,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
             referenceAuthorWidth = MIN(referenceAuthorWidth, maximumAuthorWidth);
 
             reference.authorNameWidth = referenceAuthorWidth;
-            cell.referencedAuthorLabel.textColor =
-                [DCInterfaceStyle roleColorForUser:reference.author inGuild:guild];
+            cell.referencedAuthorLabel.textColor = color;
 
             CGFloat referenceWidth =
                 MAX(0.0f, self.chatTableView.width - referenceAuthorWidth);
@@ -4752,6 +4754,8 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
         refreshed++;
     }
 
+    if (identityChanged && guild.snowflake.length && !self.readOnlyMessageListMode)
+        [[DCMessageStore sharedInstance] scheduleCheckpointForWindow:self.currentWindow];
     NSTimeInterval elapsed = CFAbsoluteTimeGetCurrent() - refreshStart;
     if (elapsed >= 0.004) {
         NSLog(@"[ChatPerf] member identity refresh %lu visible cells %.1fms (layouts preserved)",
@@ -6192,7 +6196,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 
     DCGuild *guild = [self messageRenderingGuild];
     UIImage *guildAvatar = [DCTools cachedUserAvatar:user inGuild:guild];
-    return guildAvatar ?: user.profileImage;
+    if (guildAvatar) return guildAvatar;
+    if (guild.snowflake.length && [user.guildAvatarIDs objectForKey:guild.snowflake])
+        return nil;
+    return user.profileImage;
 }
 
 - (void)ensureAvatarForUser:(DCUser *)user {

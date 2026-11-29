@@ -710,6 +710,7 @@ static NSString *DCPrettyTimestampForDate(NSDate *date) {
     if ([jsonUser objectForKey:@"global_name"] != nil) {
         value = [jsonUser objectForKey:@"global_name"];
         user.globalName = [value isKindOfClass:[NSString class]] ? value : nil;
+        user.globalNameResolved = YES;
     }
 
     if ([jsonUser objectForKey:@"avatar"] != nil) {
@@ -989,7 +990,7 @@ static NSString *DCPrettyTimestampForDate(NSDate *date) {
                                         NSURL *imageURL) {
             if (retrievedImage && finished) {
                 rawAvatar = retrievedImage;
-            } else if (user.rawProfileImage && user.rawProfileImage.size.width > 0) {
+            } else if (!usesGuildAvatar && user.rawProfileImage && user.rawProfileImage.size.width > 0) {
                 rawAvatar = user.rawProfileImage;
             }
             dispatch_group_leave(group);
@@ -1028,6 +1029,12 @@ static NSString *DCPrettyTimestampForDate(NSDate *date) {
                 return;
             }
             UIImage *avatar = rawAvatar;
+            if (!avatar && usesGuildAvatar) {
+                @synchronized(requestKeys) {
+                    [requestKeys removeObject:cacheKey];
+                }
+                return;
+            }
             if (!avatar) {
                 NSInteger selector = 0;
                 if (user.discriminator == 0) {
@@ -1186,7 +1193,7 @@ static void DCFillMissingUserFieldsFromJSON(DCUser *user, NSDictionary *jsonUser
         user.username = value;
 
     value = [jsonUser objectForKey:@"global_name"];
-    if (!user.globalName.length && [value isKindOfClass:[NSString class]])
+    if (!user.globalNameResolved && !user.globalName.length && [value isKindOfClass:[NSString class]])
         user.globalName = value;
 
     value = [jsonUser objectForKey:@"avatar"];
@@ -1464,6 +1471,14 @@ static void DCFillMissingUserFieldsFromJSON(DCUser *user, NSDictionary *jsonUser
                 }
 
                 if (referenceAuthor && referenceID.length) {
+                    NSString *guildID = [referenceJSON objectForKey:@"guild_id"];
+                    if (![guildID isKindOfClass:[NSString class]] || !guildID.length)
+                        guildID = contextChannel.parentGuild.snowflake;
+                    [DCServerCommunicator.sharedInstance
+                        applyGuildProfileFromMember:[referenceJSON objectForKey:@"member"]
+                                              toUser:referenceAuthor
+                                             guildID:guildID
+                                       authoritative:NO];
                     reference.author = referenceAuthor;
 
                     if (content.length) {
@@ -2770,7 +2785,9 @@ static void DCFillMissingUserFieldsFromJSON(DCUser *user, NSDictionary *jsonUser
                 dispatch_sync(DCServerCommunicator.sharedInstance.accessQueue, ^{
                     obj = [DCServerCommunicator.sharedInstance.loadedUsers.allValues
                         filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(DCUser *obj, NSDictionary *bindings) {
-                            return [obj.username isEqualToString:mentionName] || [obj.globalName isEqualToString:mentionName];
+                            return [obj.username isEqualToString:mentionName] ||
+                                   [obj.globalName isEqualToString:mentionName] ||
+                                   [obj.relationshipNickname isEqualToString:mentionName];
                         }]].firstObject;
                 });
                 if (!obj && guild) {

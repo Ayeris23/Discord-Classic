@@ -24,6 +24,8 @@ typedef NS_ENUM(NSInteger, DCUserStatus) {
 @property (strong, nonatomic) DCSnowflake* snowflake;
 @property (strong, nonatomic) NSString* username;
 @property (strong, nonatomic) NSString* globalName;
+@property (copy, nonatomic) NSString *relationshipNickname;
+@property (assign, nonatomic) BOOL globalNameResolved;
 @property (strong, nonatomic) NSMutableDictionary* guildNicknames;
 @property (strong, nonatomic) NSMutableDictionary* guildAvatarIDs;
 @property (strong, nonatomic) NSMutableDictionary* guildAvatarDecorationIDs;
