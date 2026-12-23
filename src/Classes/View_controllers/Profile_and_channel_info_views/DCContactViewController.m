@@ -76,6 +76,10 @@
                                                object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(reloadUserAvatar:)
+                                                 name:@"USER AVATAR UPDATED"
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(reloadUserAvatar:)
                                                  name:@"USER_PRESENCE_UPDATED"
                                                object:nil];
 }
@@ -180,7 +184,8 @@
     self.statusIcon.image = [DCInterfaceStyle statusImageForStatus:self.user.status];
 
     if (!self.user.profileImage) [DCTools getUserAvatar:self.user];
-    UIImage *processed = self.user.rawProfileImage
+    [DCTools getRawUserAvatar:self.user];
+    UIImage *processed = self.user.rawProfileImage.size.width > 0
         ? [DCContentManager processedAvatarForUser:self.user context:DCAssetContextProfile]
         : self.user.profileImage;
     if (processed && processed.size.width > 0) self.profileImageView.image = processed;

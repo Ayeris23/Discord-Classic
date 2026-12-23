@@ -49,6 +49,7 @@
 @property (strong, nonatomic) NSMutableSet *pendingMessageAckChannelIDs;
 @property (assign, nonatomic) BOOL pendingMessageAckFullReload;
 @property (assign, nonatomic) BOOL messageAckRefreshScheduled;
+@property (assign, nonatomic) BOOL pendingEarlyReadyActivity;
 @property (strong, nonatomic) NSMutableIndexSet *mentionedGuildRows;
 @property (strong, nonatomic) DCUnreadEdgeIndicatorView *topUnreadIndicator;
 @property (strong, nonatomic) DCUnreadEdgeIndicatorView *bottomUnreadIndicator;
@@ -128,8 +129,9 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
     // Keep the channel relationship pointed at the canonical DCUser. This is
     // especially useful after cached channels are painted before user-cache
     // hydration has completed.
-    if (channel.recipients.count != 1 ||
-        [channel.recipients objectAtIndex:0] != buddy) {
+    NSArray *recipients = channel.recipients;
+    if (recipients.count != 1 ||
+        [recipients objectAtIndex:0] != buddy) {
         channel.recipients = [NSMutableArray arrayWithObject:buddy];
 
         NSMutableArray *users = [NSMutableArray arrayWithObject:buddy];
@@ -1275,6 +1277,7 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
 }
 
 - (void)viewDidLayoutSubviews {
+    DC_LAUNCH_SCOPE("menu viewDidLayoutSubviews");
     [super viewDidLayoutSubviews];
     [self layoutUnreadEdgeIndicators];
     [self updateUnreadEdgeIndicators];
@@ -1378,6 +1381,7 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
 }
 
 - (void)viewDidLoad {
+    DC_LAUNCH_SCOPE("menu viewDidLoad");
     [super viewDidLoad];
     if (!self.channelListStatesByGuildKey) {
         self.channelListStatesByGuildKey = [NSMutableDictionary dictionary];
@@ -1396,6 +1400,10 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
                                            selector:@selector(handleMessageAck:)
                                                name:@"MESSAGE ACK"
                                              object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(handleMessageAck:)
+                                               name:@"READY ACTIVITY"
+                                             object:nil];
 
     [NSNotificationCenter.defaultCenter addObserver:self
                                            selector:@selector(reloadGuild:)
@@ -1409,6 +1417,10 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
     [NSNotificationCenter.defaultCenter addObserver:self
                                            selector:@selector(updateStatusForUser:)
                                                name:@"RELOAD USER DATA"
+                                             object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(handleAvatarUpdate:)
+                                               name:@"USER AVATAR UPDATED"
                                              object:nil];
     // these are resource intensive, do not use whenever possible
     [NSNotificationCenter.defaultCenter addObserver:self
@@ -1501,10 +1513,7 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
     if (!channel) return NO;
     if (channel.unread || channel.mentionCount > 0) return YES;
 
-    if (channel.lastMessageId.length == 0) return NO;
-    if (channel.lastReadMessageId.length == 0) return YES;
-
-    return ![channel.lastMessageId isEqualToString:channel.lastReadMessageId];
+    return DCCompareMessageIDs(channel.lastMessageId, channel.lastReadMessageId) == NSOrderedDescending;
 }
 
 - (UIButton *)actionSheetButtonWithTitle:(NSString *)title inView:(UIView *)view {
@@ -1945,6 +1954,21 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
                                withRowAnimation:UITableViewRowAnimationNone];
 }
 
+- (void)handleAvatarUpdate:(NSNotification *)notification {
+    DCUser *user = notification.object;
+    if (![user isKindOfClass:[DCUser class]] || !user.snowflake.length ||
+        user.profileImage.size.width <= 0 || ![self isDirectMessagesGuild:self.selectedGuild]) return;
+    for (NSIndexPath *path in [self.channelTableView indexPathsForVisibleRows]) {
+        DCChannel *channel = [self displayedChannelAtIndexPath:path];
+        if (channel.type != DCChannelTypeDM) continue;
+        if (![channel.recipientIDs containsObject:user.snowflake] &&
+            ![[[channel.recipients firstObject] snowflake] isEqualToString:user.snowflake]) continue;
+        DCPrivateChannelTableCell *cell = (id)[self.channelTableView cellForRowAtIndexPath:path];
+        if ([cell isKindOfClass:[DCPrivateChannelTableCell class]] && cell.pfp.image != user.profileImage)
+            cell.pfp.image = user.profileImage;
+    }
+}
+
 - (void)updateStatusForUser:(NSNotification *)notification {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1954,8 +1978,8 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
     }
     DCUser *updatedUser = [notification.object isKindOfClass:[DCUser class]]
         ? (DCUser *)notification.object : nil;
-    if (!updatedUser ||
-        !updatedUser.snowflake.length) {
+    NSString *updatedUserID = updatedUser.snowflake;
+    if (![updatedUserID isKindOfClass:[NSString class]] || !updatedUserID.length) {
         return;
     }
 
@@ -1977,10 +2001,18 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
         ? self.displayChannels : [privateGuild channelsSnapshot];
     for (DCChannel *channel in channelsForRows) {
         if (channel.type == DCChannelTypeDM) {
-            BOOL referencesUser = [channel.recipientIDs containsObject:updatedUser.snowflake];
+            NSArray *recipientIDs = channel.recipientIDs;
+            BOOL referencesUser = [recipientIDs containsObject:updatedUserID];
+            if (!referencesUser && recipientIDs.count == 1 &&
+                [[recipientIDs firstObject] isKindOfClass:[NSString class]] &&
+                [[recipientIDs firstObject] length] &&
+                ![[recipientIDs firstObject] isEqualToString:DCServerCommunicator.sharedInstance.snowflake]) {
+                row++;
+                continue;
+            }
             DCUser *buddy = [self directMessageBuddyForChannel:channel];
             if (!referencesUser && buddy) {
-                referencesUser = [buddy.snowflake isEqualToString:updatedUser.snowflake];
+                referencesUser = [buddy.snowflake isEqualToString:updatedUserID];
             }
 
             if (referencesUser) {
@@ -2046,13 +2078,22 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
 
     if (!self.isViewLoaded || !self.view.window) return;
 
-    NSString *channelID = notification.userInfo[@"channelId"];
-    if (![channelID isKindOfClass:[NSString class]] || channelID.length == 0) {
-        self.pendingMessageAckFullReload = YES;
-    } else {
+    if ([notification.name isEqualToString:@"READY ACTIVITY"]) {
+        NSArray *channelIDs = notification.userInfo[@"channelIds"];
+        if (![channelIDs isKindOfClass:[NSArray class]] || !channelIDs.count) return;
         if (!self.pendingMessageAckChannelIDs)
             self.pendingMessageAckChannelIDs = [NSMutableSet set];
-        [self.pendingMessageAckChannelIDs addObject:channelID];
+        [self.pendingMessageAckChannelIDs addObjectsFromArray:channelIDs];
+        self.pendingEarlyReadyActivity = YES;
+    } else {
+        NSString *channelID = notification.userInfo[@"channelId"];
+        if (![channelID isKindOfClass:[NSString class]] || channelID.length == 0) {
+            self.pendingMessageAckFullReload = YES;
+        } else {
+            if (!self.pendingMessageAckChannelIDs)
+                self.pendingMessageAckChannelIDs = [NSMutableSet set];
+            [self.pendingMessageAckChannelIDs addObject:channelID];
+        }
     }
 
     if (self.messageAckRefreshScheduled) return;
@@ -2071,7 +2112,13 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
     self.pendingMessageAckFullReload = NO;
     NSSet *channelIDs = [self.pendingMessageAckChannelIDs copy];
     [self.pendingMessageAckChannelIDs removeAllObjects];
+    BOOL earlyReadyActivity = self.pendingEarlyReadyActivity;
+    self.pendingEarlyReadyActivity = NO;
     if (!self.isViewLoaded || !self.view.window) return;
+    if (earlyReadyActivity) {
+        DCPerfLog(@"ActivityPerf", @"READY early menu flush channels=%lu ready=%d",
+                  (unsigned long)channelIDs.count, DCServerCommunicator.sharedInstance.readyReadStateAvailable);
+    }
     if (reloadAllChannels) [self rebuildMentionedGuildRows];
 
     DCServerCommunicator *communicator = DCServerCommunicator.sharedInstance;
@@ -2199,12 +2246,19 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
 // loaded until the user taps Back; its storyboard labels may still contain
 // their default Direct Messages text at that point.
 - (void)viewWillAppear:(BOOL)animated {
+    DC_LAUNCH_SCOPE("menu viewWillAppear");
     [super viewWillAppear:animated];
     [self installMenuRefreshControls];
     [self refreshTrayFromCanonicalState];
 }
 
 - (void)viewDidAppear:(BOOL)animated {
+    DC_LAUNCH_SCOPE("menu viewDidAppear");
+    static BOOL didLogFirstAppearance = NO;
+    if (!didLogFirstAppearance) {
+        didLogFirstAppearance = YES;
+        DCPerfLog(@"LaunchPerf", @"menu first viewDidAppear (lifecycle proxy)");
+    }
     [super viewDidAppear:animated];
     [self updateUnreadEdgeIndicators];
     [self updateChannelUnreadEdgeIndicators];

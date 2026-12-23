@@ -133,16 +133,19 @@ FOUNDATION_EXPORT void DCCacheGuildProfileStep(DCCacheGuildDecodeStep step,
 // This record is deliberately written only after the state represented by
 // sequence has been queued/durably flushed. It is tiny and is not a second
 // copy of application state; it is only the cursor Discord needs for RESUME.
-- (void)saveGatewayCheckpointWithSessionID:(NSString *)sessionID
-                                 resumeURL:(NSString *)resumeURL
-                                  sequence:(NSInteger)sequence
-                                    userID:(NSString *)userID
-                                completion:(void (^)(BOOL success))completion;
+- (void)saveGatewayStateWithGuilds:(NSArray *)guilds
+                         userInfo:(DCUserInfo *)userInfo
+                            users:(NSDictionary *)users
+                        sessionID:(NSString *)sessionID
+                        resumeURL:(NSString *)resumeURL
+                         sequence:(NSInteger)sequence
+                       generation:(NSUInteger)generation
+                       completion:(void (^)(BOOL success))completion;
+- (NSUInteger)gatewayCheckpointGeneration;
 - (NSDictionary *)loadGatewayCheckpoint;
 - (void)invalidateGatewayCheckpoint;
 
 // --- Guild/structure cache ---
-- (void)saveGuilds:(NSArray *)guilds;
 - (NSArray *)loadCachedGuilds;
 - (void)invalidateGuildCache;
 
@@ -165,8 +168,8 @@ FOUNDATION_EXPORT void DCCacheGuildProfileStep(DCCacheGuildDecodeStep step,
 // Users are persisted as small durable records rather than archiving runtime
 // UIImages/processed assets. Last-known presence is retained as part of the
 // resumable state baseline and is overwritten by live Gateway presence data.
-- (void)saveUsers:(NSDictionary *)users;
 - (NSDictionary *)loadCachedUsers;
+- (NSDictionary *)loadCachedUsersForAccountID:(NSString *)expectedAccountID;
 - (void)invalidateUserCache;
 
 // --- User info cache ---

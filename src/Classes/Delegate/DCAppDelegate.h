@@ -18,4 +18,6 @@
 @property (assign, nonatomic) BOOL hackyMode;
 
 @property (assign, nonatomic) BOOL loggingOut;
+
+- (void)scheduleChatParserPrewarm;
 @end

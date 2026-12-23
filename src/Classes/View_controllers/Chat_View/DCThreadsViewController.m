@@ -329,6 +329,9 @@ static NSString *DCThreadRelativeTime(NSString *snowflake) {
                                                  name:@"RELOAD USER DATA" object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(refreshVisibleAuthors:)
+                                                 name:@"USER AVATAR UPDATED" object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(refreshVisibleAuthors:)
                                                  name:@"GuildMemberListUpdated" object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(channelRegistryDidChange:)

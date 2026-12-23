@@ -153,6 +153,7 @@ totalBytesExpectedToWrite:(NSInteger)totalBytesExpectedToWrite {
 @interface DCChannel ()
 
 @property NSURLConnection *connection;
+@property (nonatomic, strong) NSData *packedPermissionOverwrites;
 - (NSArray *)getMessages:(int)numberOfMessages
                 cursorID:(NSString *)cursorID
                parameter:(NSString *)parameter;
@@ -161,8 +162,77 @@ totalBytesExpectedToWrite:(NSInteger)totalBytesExpectedToWrite {
 
 NSString * const DCChannelMentionCountDidChangeNotification = @"DCChannelMentionCountDidChange";
 
+NSComparisonResult DCCompareMessageIDs(id left, id right) {
+    NSString *a = [left isKindOfClass:[NSString class]] ? left : @"";
+    NSString *b = [right isKindOfClass:[NSString class]] ? right : @"";
+    if (a.length < b.length) return NSOrderedAscending;
+    if (a.length > b.length) return NSOrderedDescending;
+    return [a compare:b options:NSLiteralSearch];
+}
+
+@interface DCChannel ( )
+@property (nonatomic, strong) id metadataRevisionToken;
+@end
+
 @implementation DCChannel
+
+- (id)metadataRevision {
+    @synchronized (self) {
+        if (!self.metadataRevisionToken) self.metadataRevisionToken = [NSObject new];
+        return self.metadataRevisionToken;
+    }
+}
+@synthesize snowflake = _snowflake;
+- (void)setSnowflake:(DCSnowflake *)value {
+    @synchronized (self) {
+        if (_snowflake == value || [_snowflake isEqual:value]) return;
+        _snowflake = [value copy];
+        self.metadataRevisionToken = nil;
+    }
+}
+@synthesize parentID = _parentID;
+- (void)setParentID:(DCSnowflake *)value {
+    @synchronized (self) {
+        if (_parentID == value || [_parentID isEqual:value]) return;
+        _parentID = [value copy];
+        self.metadataRevisionToken = nil;
+    }
+}
+@synthesize name = _name;
+- (void)setName:(NSString *)value {
+    @synchronized (self) {
+        if (_name == value || [_name isEqual:value]) return;
+        _name = [value copy];
+        self.metadataRevisionToken = nil;
+    }
+}
+@synthesize iconID = _iconID;
+- (void)setIconID:(NSString *)value {
+    @synchronized (self) {
+        if (_iconID == value || [_iconID isEqual:value]) return;
+        _iconID = [value copy];
+        self.metadataRevisionToken = nil;
+    }
+}
+@synthesize type = _type;
+- (void)setType:(DCChannelType)value {
+    @synchronized (self) {
+        if (_type == value) return;
+        _type = value;
+        self.metadataRevisionToken = nil;
+    }
+}
+@synthesize position = _position;
+- (void)setPosition:(NSInteger)value {
+    @synchronized (self) {
+        if (_position == value) return;
+        _position = value;
+        self.metadataRevisionToken = nil;
+    }
+}
+- (NSString *)name { @synchronized (self) { return _name; } }
 @synthesize users;
+@synthesize permissionOverwrites = _permissionOverwrites;
 
 - (void)setMentionCount:(NSInteger)mentionCount {
     NSInteger normalized = MAX(0, mentionCount);
@@ -263,13 +333,31 @@ static dispatch_queue_t channel_send_queue;
                       self.snowflake, (long)self.type, self.unread, self.name];
 }
 
+- (void)refreshUnreadState {
+    self.unread = self.mentionCount > 0 ||
+        DCCompareMessageIDs(self.lastMessageId, self.lastReadMessageId) == NSOrderedDescending;
+}
+
 - (void)checkIfRead {
-    self.unread = (self.mentionCount > 0) || 
-                  (self.lastMessageId && 
-                   self.lastMessageId != (id)NSNull.null && 
-                   [self.lastMessageId isKindOfClass:[NSString class]] && 
-                   ![self.lastMessageId isEqualToString:self.lastReadMessageId]);
+    [self refreshUnreadState];
     [self.parentGuild checkIfRead];
+}
+
+- (void)publishRetrievedMessageActivity:(NSArray *)payloads token:(NSString *)token {
+    NSString *latestID = nil;
+    for (id payload in payloads) {
+        if (![payload isKindOfClass:[NSDictionary class]]) continue;
+        if (![[payload objectForKey:@"channel_id"] isEqual:self.snowflake]) continue;
+        id messageID = [payload objectForKey:@"id"];
+        if (DCCompareMessageIDs(messageID, latestID) == NSOrderedDescending)
+            latestID = messageID;
+    }
+    if (!latestID.length || !token.length) return;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        DCServerCommunicator *communicator = DCServerCommunicator.sharedInstance;
+        if (![communicator.token isEqualToString:token]) return;
+        [communicator recordRetrievedMessageID:latestID forChannel:self];
+    });
 }
 
 // copied straight from https://stackoverflow.com/a/7935625, thanks!
@@ -315,9 +403,10 @@ static dispatch_queue_t channel_send_queue;
     referencingMessage:(DCMessage *)referencedMessage
            disablePing:(BOOL)disablePing {
     dispatch_async([self get_channel_send_queue], ^{
+        NSString *requestToken = [DCServerCommunicator.sharedInstance.token copy];
         NSMutableURLRequest *urlRequest = [DCServerCommunicator
             requestWithPath:[NSString stringWithFormat:@"/channels/%@/messages", self.snowflake]
-                      token:DCServerCommunicator.sharedInstance.token];
+                      token:requestToken];
         [urlRequest setValue:@"no-store" forHTTPHeaderField:@"Cache-Control"];
 
             NSString *escapedMessage = message;
@@ -388,7 +477,11 @@ static dispatch_queue_t channel_send_queue;
             }
         }
 
-        if (!responseData || responseCode.statusCode != 200) {
+        if (responseData && responseCode.statusCode == 200) {
+            id payload = [NSJSONSerialization JSONObjectWithData:responseData options:0 error:nil];
+            if ([payload isKindOfClass:[NSDictionary class]])
+                [self publishRetrievedMessageActivity:@[payload] token:requestToken];
+        } else {
             dispatch_async(dispatch_get_main_queue(), ^{
                 UIAlertView *alert = [[UIAlertView alloc]
                     initWithTitle:@"Failed to Send"
@@ -693,6 +786,12 @@ static dispatch_queue_t channel_send_queue;
     dispatch_async(dispatch_get_main_queue(), ^{
         DCAttachmentUploadCompletionBlock finishedBlock =
             ^(NSString *messageSnowflake, NSError *error) {
+                DCServerCommunicator *communicator = DCServerCommunicator.sharedInstance;
+                NSString *requestToken = [request valueForHTTPHeaderField:@"Authorization"];
+                if (!error && messageSnowflake.length && requestToken.length &&
+                    [communicator.token isEqualToString:requestToken]) {
+                    [communicator recordRetrievedMessageID:messageSnowflake forChannel:self];
+                }
                 if (completion) completion(messageSnowflake, error);
                 dispatch_semaphore_signal(finished);
             };
@@ -1093,9 +1192,10 @@ static dispatch_queue_t channel_send_queue;
         [path appendFormat:@"%@=%@", parameter, cursorID];
     }
 
+    NSString *requestToken = [DCServerCommunicator.sharedInstance.token copy];
     NSMutableURLRequest *urlRequest = [DCServerCommunicator
         requestWithPath:path
-                  token:DCServerCommunicator.sharedInstance.token];
+                  token:requestToken];
     [urlRequest setValue:@"no-store" forHTTPHeaderField:@"Cache-Control"];
 
     NSError *error                  = nil;
@@ -1143,11 +1243,14 @@ static dispatch_queue_t channel_send_queue;
         NSLog(@"Error: %@", parseError);
         return nil;
     }
+    if (![parsedResponse isKindOfClass:[NSArray class]]) return nil;
     if (parsedResponse.count <= 0) {
         return [NSArray array];
     }
 
     CFAbsoluteTime jsonElapsed = CFAbsoluteTimeGetCurrent() - jsonStart;
+    if (!cursorID.length)
+        [self publishRetrievedMessageActivity:parsedResponse token:requestToken];
 
     // Model/UI-backed message construction still commits on main, but REST
     // history defers the legacy screen-width height pass. Convert one message
@@ -1210,9 +1313,10 @@ static dispatch_queue_t channel_send_queue;
         [path appendString:[NSString stringWithFormat:@"after=%@", message.snowflake]];
     }
 
+    NSString *requestToken = [DCServerCommunicator.sharedInstance.token copy];
     NSMutableURLRequest *urlRequest = [DCServerCommunicator
         requestWithPath:path
-                  token:DCServerCommunicator.sharedInstance.token];
+                  token:requestToken];
     [urlRequest setValue:@"no-store" forHTTPHeaderField:@"Cache-Control"];
 
     NSError *error                  = nil;
@@ -1261,11 +1365,13 @@ static dispatch_queue_t channel_send_queue;
        NSLog(@"Error: %@", parseError);
        return nil;
    }
+   if (![parsedResponse isKindOfClass:[NSArray class]]) return nil;
    if (parsedResponse.count <= 0) {
        return [NSArray array];
    }
 
    CFAbsoluteTime jsonElapsed = CFAbsoluteTimeGetCurrent() - jsonStart;
+   [self publishRetrievedMessageActivity:parsedResponse token:requestToken];
 
    // Keep model/UI-backed conversion on main, but defer legacy sizing.
    // Each message is its own main-queue slice so slow message parsing does not
@@ -1431,6 +1537,19 @@ static NSUInteger DCCompactOverwritesDecodedChannels = 0;
 static NSUInteger DCCompactOverwritesDecodedEntries = 0;
 static NSUInteger DCCompactOverwritesDecodedBytes = 0;
 
+
+static NSString *DCCacheDecimalString(uint64_t value) {
+    char buffer[20];
+    char *end = buffer + sizeof(buffer);
+    char *cursor = end;
+    do {
+        *--cursor = (char)('0' + value % 10);
+        value /= 10;
+    } while (value);
+    return [[NSString alloc] initWithBytes:cursor length:(NSUInteger)(end - cursor)
+                                 encoding:NSASCIIStringEncoding];
+}
+
 static BOOL DCParseCacheUnsigned64(id value, uint64_t *number) {
     if (![value isKindOfClass:[NSString class]]) return NO;
     const char *digits = [(NSString *)value UTF8String];
@@ -1439,7 +1558,8 @@ static BOOL DCParseCacheUnsigned64(id value, uint64_t *number) {
     for (const unsigned char *p = (const unsigned char *)digits; *p; ++p) {
         if (*p < '0' || *p > '9') return NO;
         uint64_t digit = *p - '0';
-        if (result > (UINT64_MAX - digit) / 10) return NO;
+        if (result > UINT64_MAX / 10 ||
+            (result == UINT64_MAX / 10 && digit > UINT64_MAX % 10)) return NO;
         result = result * 10 + digit;
     }
     *number = result;
@@ -1459,59 +1579,146 @@ static uint64_t DCReadCacheUInt64(const uint8_t *bytes) {
     return value;
 }
 
-static NSData *DCPackChannelOverwrites(NSArray *overwrites) {
-    if (!overwrites.count) return nil;
-    NSMutableData *packed = [NSMutableData dataWithBytes:"DCOW\x01" length:5];
+static BOOL DCEncodeOverwrite(id object, uint8_t *bytes) {
+    if (![object isKindOfClass:[NSDictionary class]]) return NO;
+    NSDictionary *entry = object;
+    if (entry.count != 4) return NO;
+    id typeValue = [entry objectForKey:@"type"];
+    if (![typeValue isKindOfClass:[NSNumber class]]) return NO;
+    NSInteger type = [typeValue integerValue];
+    if (type != 0 && type != 1) return NO;
+    uint64_t identifier = 0, allow = 0, deny = 0;
+    if (!DCParseCacheUnsigned64([entry objectForKey:@"id"], &identifier) ||
+        !DCParseCacheUnsigned64([entry objectForKey:@"allow"], &allow) ||
+        !DCParseCacheUnsigned64([entry objectForKey:@"deny"], &deny)) return NO;
+    bytes[0] = (uint8_t)type;
+    DCWriteCacheUInt64(bytes + 1, identifier);
+    DCWriteCacheUInt64(bytes + 9, allow);
+    DCWriteCacheUInt64(bytes + 17, deny);
+    return YES;
+}
+
+static NSData *DCPackChannelOverwritesReusingData(NSArray *overwrites, NSData *cachedData) {
+    if (!overwrites.count || overwrites.count > 100000) return nil;
+    NSUInteger length = 5 + overwrites.count * 25;
+    const uint8_t *cachedBytes = cachedData.length == length ? cachedData.bytes : NULL;
+    if (cachedBytes && memcmp(cachedBytes, "DCOW\x01", 5) != 0) cachedBytes = NULL;
+    NSMutableData *packed = nil;
+    NSUInteger offset = 5;
     for (id object in overwrites) {
-        if (![object isKindOfClass:[NSDictionary class]]) return nil;
-        NSDictionary *entry = (NSDictionary *)object;
-        // Preserve any unknown or nonstandard payload using legacy NSCoding.
-        if (entry.count != 4) return nil;
-        id typeValue = [entry objectForKey:@"type"];
-        if (![typeValue isKindOfClass:[NSNumber class]]) return nil;
-        NSInteger type = [typeValue integerValue];
-        if (type != 0 && type != 1) return nil;
-        uint64_t identifier = 0, allow = 0, deny = 0;
-        if (!DCParseCacheUnsigned64([entry objectForKey:@"id"], &identifier) ||
-            !DCParseCacheUnsigned64([entry objectForKey:@"allow"], &allow) ||
-            !DCParseCacheUnsigned64([entry objectForKey:@"deny"], &deny)) return nil;
-        uint8_t bytes[25];
-        bytes[0] = (uint8_t)type;
-        DCWriteCacheUInt64(bytes + 1, identifier);
-        DCWriteCacheUInt64(bytes + 9, allow);
-        DCWriteCacheUInt64(bytes + 17, deny);
-        [packed appendBytes:bytes length:sizeof(bytes)];
+        uint8_t record[25];
+        if (!DCEncodeOverwrite(object, record)) return nil;
+        if (!packed && (!cachedBytes || memcmp(cachedBytes + offset, record, 25) != 0)) {
+            packed = [NSMutableData dataWithLength:length];
+            memcpy(packed.mutableBytes, cachedBytes ? cachedBytes : (const uint8_t *)"DCOW\x01", offset);
+        }
+        if (packed) memcpy((uint8_t *)packed.mutableBytes + offset, record, 25);
+        offset += 25;
     }
-    return packed;
+    return packed ? [packed copy] : cachedData;
+}
+
+static NSData *DCPackChannelOverwrites(NSArray *overwrites) {
+    return DCPackChannelOverwritesReusingData(overwrites, nil);
+}
+
+static BOOL DCValidatePackedOverwrites(NSData *data) {
+    NSUInteger length = data.length;
+    if (length < 5 || (length - 5) % 25 != 0 || (length - 5) / 25 > 100000) return NO;
+    const uint8_t *bytes = data.bytes;
+    if (memcmp(bytes, "DCOW\x01", 5) != 0) return NO;
+    for (NSUInteger offset = 5; offset < length; offset += 25) {
+        if (bytes[offset] > 1) return NO;
+    }
+    return YES;
 }
 
 static NSArray *DCUnpackChannelOverwrites(NSData *data) {
     const NSUInteger headerSize = 5;
     const NSUInteger recordSize = 25;
     NSUInteger length = data.length;
-    if (length < headerSize || (length - headerSize) % recordSize != 0 ||
-        (length - headerSize) / recordSize > 100000) return nil;
-    const uint8_t *bytes = (const uint8_t *)data.bytes;
-    if (memcmp(bytes, "DCOW\x01", headerSize) != 0) return nil;
+    const uint8_t *bytes = data.bytes;
     NSUInteger count = (length - headerSize) / recordSize;
     NSMutableArray *overwrites = [NSMutableArray arrayWithCapacity:count];
     for (NSUInteger i = 0; i < count; ++i) {
         const uint8_t *record = bytes + headerSize + i * recordSize;
-        if (record[0] != 0 && record[0] != 1) return nil;
-        NSString *identifier = [NSString stringWithFormat:@"%llu",
-                                (unsigned long long)DCReadCacheUInt64(record + 1)];
-        NSString *allow = [NSString stringWithFormat:@"%llu",
-                           (unsigned long long)DCReadCacheUInt64(record + 9)];
-        NSString *deny = [NSString stringWithFormat:@"%llu",
-                          (unsigned long long)DCReadCacheUInt64(record + 17)];
-        [overwrites addObject:[NSDictionary dictionaryWithObjectsAndKeys:
-                               identifier, @"id", allow, @"allow", deny, @"deny",
-                               [NSNumber numberWithUnsignedChar:record[0]], @"type", nil]];
+        [overwrites addObject:@{@"id": DCCacheDecimalString(DCReadCacheUInt64(record + 1)),
+                                @"allow": DCCacheDecimalString(DCReadCacheUInt64(record + 9)),
+                                @"deny": DCCacheDecimalString(DCReadCacheUInt64(record + 17)),
+                                @"type": record[0] ? @1 : @0}];
     }
-    ++DCCompactOverwritesDecodedChannels;
-    DCCompactOverwritesDecodedEntries += count;
-    DCCompactOverwritesDecodedBytes += length;
-    return overwrites;
+    return [overwrites copy];
+}
+
+- (NSArray *)permissionOverwrites {
+    @synchronized (self) {
+        if (!_permissionOverwrites && self.packedPermissionOverwrites) {
+            _permissionOverwrites = DCUnpackChannelOverwrites(self.packedPermissionOverwrites);
+            NSLog(@"[OverwritePerf] hydrated %lu entries main=%d",
+                  (unsigned long)_permissionOverwrites.count, [NSThread isMainThread]);
+        }
+        return _permissionOverwrites;
+    }
+}
+
++ (NSData *)packedOverwritesForArray:(NSArray *)overwrites {
+    return DCPackChannelOverwrites(overwrites);
+}
+
++ (NSData *)packedOverwritesForArray:(NSArray *)overwrites reusingData:(NSData *)cachedData {
+    return DCPackChannelOverwritesReusingData(overwrites, cachedData);
+}
+
+- (NSData *)packedOverwriteSnapshot {
+    @synchronized (self) {
+        return self.packedPermissionOverwrites;
+    }
+}
+
+- (void)applyPreparedOverwrites:(NSArray *)overwrites packedData:(NSData *)packedData {
+    @synchronized (self) {
+        if (packedData) {
+            if ([self.packedPermissionOverwrites isEqual:packedData]) return;
+            _permissionOverwrites = nil;
+            self.packedPermissionOverwrites = packedData;
+        } else {
+            if (!self.packedPermissionOverwrites &&
+                (_permissionOverwrites == overwrites || [_permissionOverwrites isEqual:overwrites])) return;
+            _permissionOverwrites = [overwrites copy];
+            self.packedPermissionOverwrites = nil;
+        }
+        self.metadataRevisionToken = nil;
+    }
+}
+
+- (void)setPermissionOverwrites:(NSArray *)overwrites {
+    @synchronized (self) {
+        if (_permissionOverwrites == overwrites && !self.packedPermissionOverwrites) return;
+        if (_permissionOverwrites && [_permissionOverwrites isEqual:overwrites]) return;
+        if (self.packedPermissionOverwrites && overwrites) {
+            NSData *packed = DCPackChannelOverwrites(overwrites);
+            if ([packed isEqual:self.packedPermissionOverwrites]) return;
+        }
+        _permissionOverwrites = [overwrites copy];
+        self.packedPermissionOverwrites = nil;
+        self.metadataRevisionToken = nil;
+    }
+}
+
+- (void)copyPermissionOverwritesToChannel:(DCChannel *)channel {
+    @synchronized (self) {
+        channel.permissionOverwrites = _permissionOverwrites;
+        channel.packedPermissionOverwrites = self.packedPermissionOverwrites;
+        channel.metadataRevisionToken = nil;
+    }
+}
+
+- (id)permissionOverwriteCacheValue {
+    @synchronized (self) {
+        if (self.packedPermissionOverwrites.length > 5) return self.packedPermissionOverwrites;
+        if (!_permissionOverwrites.count) return @[];
+        return DCPackChannelOverwrites(_permissionOverwrites) ?: (id)_permissionOverwrites;
+    }
 }
 
 + (void)resetCompactOverwriteCacheStats {
@@ -1520,12 +1727,78 @@ static NSArray *DCUnpackChannelOverwrites(NSData *data) {
     DCCompactOverwritesDecodedBytes = 0;
 }
 
++ (void)finishCompactOverwriteCacheDecode {
+    NSLog(@"[GuildCachePerf] deferred overwrites %lu channels, %lu entries",
+          (unsigned long)DCCompactOverwritesDecodedChannels,
+          (unsigned long)DCCompactOverwritesDecodedEntries);
+}
+
 + (void)getCompactOverwriteCacheChannels:(NSUInteger *)channels
                                  entries:(NSUInteger *)entries
                                   bytes:(NSUInteger *)bytes {
     if (channels) *channels = DCCompactOverwritesDecodedChannels;
     if (entries) *entries = DCCompactOverwritesDecodedEntries;
     if (bytes) *bytes = DCCompactOverwritesDecodedBytes;
+}
+
+#pragma mark - Compact guild channel records
+
+- (NSArray *)compactCacheRecord {
+    if (self.type == DCChannelTypeDM || self.type == DCChannelTypeGroupDM ||
+        self.recipients.count || self.recipientIDs.count) return nil;
+    if (![self.snowflake isKindOfClass:[NSString class]] || !self.snowflake.length) return nil;
+    // Empty arrays represent absent optional strings without losing empty strings.
+    NSUInteger flags = (self.muted ? 1 : 0) | (self.readable ? 2 : 0) | (self.writeable ? 4 : 0);
+    return @[self.snowflake, self.parentID ?: (id)@[], self.name ?: (id)@[],
+             self.lastMessageId ?: (id)@[], self.lastReadMessageId ?: (id)@[],
+             @(self.mentionCount), @(flags), @(self.type), @(self.position),
+             self.iconID ?: (id)@[], [self permissionOverwriteCacheValue]];
+}
+
+- (id)initWithCompactCacheRecord:(NSArray *)record {
+    CFAbsoluteTime decodeStart = DCCacheGuildProfileBegin();
+    if (![record isKindOfClass:[NSArray class]] || record.count != 11) return nil;
+    if (![[record objectAtIndex:0] isKindOfClass:[NSString class]] || ![[record objectAtIndex:0] length]) return nil;
+    for (NSUInteger i = 1; i <= 9; ++i) {
+        id value = [record objectAtIndex:i];
+        if (i >= 5 && i <= 8) {
+            if (![value isKindOfClass:[NSNumber class]]) return nil;
+        } else if (![value isKindOfClass:[NSString class]] &&
+                   !([value isKindOfClass:[NSArray class]] && ![value count])) return nil;
+    }
+    NSUInteger flags = [[record objectAtIndex:6] unsignedIntegerValue];
+    if (flags > 7) return nil;
+    NSInteger type = [[record objectAtIndex:7] integerValue];
+    if (type == DCChannelTypeDM || type == DCChannelTypeGroupDM) return nil;
+    self = [super init];
+    if (self) {
+        _mentionCount = MAX(0, [[record objectAtIndex:5] integerValue]);
+        self.snowflake = [record objectAtIndex:0];
+        self.parentID = [[record objectAtIndex:1] isKindOfClass:[NSString class]] ? [record objectAtIndex:1] : nil;
+        self.name = [[record objectAtIndex:2] isKindOfClass:[NSString class]] ? [record objectAtIndex:2] : nil;
+        self.lastMessageId = [[record objectAtIndex:3] isKindOfClass:[NSString class]] ? [record objectAtIndex:3] : nil;
+        self.lastReadMessageId = [[record objectAtIndex:4] isKindOfClass:[NSString class]] ? [record objectAtIndex:4] : nil;
+        self.muted = (flags & 1) != 0;
+        self.readable = (flags & 2) != 0;
+        self.writeable = (flags & 4) != 0;
+        self.type = (DCChannelType)type;
+        self.position = [[record objectAtIndex:8] integerValue];
+        self.iconID = [[record objectAtIndex:9] isKindOfClass:[NSString class]] ? [record objectAtIndex:9] : nil;
+        CFAbsoluteTime overwritesStart = DCCacheGuildProfileBegin();
+        id overwrites = [record objectAtIndex:10];
+        if ([overwrites isKindOfClass:[NSData class]]) {
+            if (!DCValidatePackedOverwrites(overwrites)) return nil;
+            self.packedPermissionOverwrites = overwrites;
+            ++DCCompactOverwritesDecodedChannels;
+            DCCompactOverwritesDecodedEntries += ([overwrites length] - 5) / 25;
+            DCCompactOverwritesDecodedBytes += [overwrites length];
+        } else if ([overwrites isKindOfClass:[NSArray class]]) {
+            self.permissionOverwrites = overwrites;
+        } else return nil;
+        DCCacheGuildProfileStep(DCCacheGuildDecodeStepOverwrites, overwritesStart);
+    }
+    DCCacheGuildProfileEnd(DCCacheGuildObjectTypeChannel, decodeStart);
+    return self;
 }
 
 #pragma mark - NSCoding
@@ -1540,13 +1813,11 @@ static NSArray *DCUnpackChannelOverwrites(NSData *data) {
     [aCoder encodeBool:self.muted               forKey:@"muted"];
     [aCoder encodeBool:self.readable            forKey:@"readable"];
     [aCoder encodeBool:self.writeable           forKey:@"writeable"];
-    if (self.permissionOverwrites.count) {
-        NSData *compact = DCPackChannelOverwrites(self.permissionOverwrites);
-        if (compact) {
-            [aCoder encodeObject:compact forKey:@"permissionOverwritesCompact"];
-        } else {
-            [aCoder encodeObject:self.permissionOverwrites forKey:@"permissionOverwrites"];
-        }
+    id overwrites = [self permissionOverwriteCacheValue];
+    if ([overwrites isKindOfClass:[NSData class]]) {
+        [aCoder encodeObject:overwrites forKey:@"permissionOverwritesCompact"];
+    } else if ([overwrites count]) {
+        [aCoder encodeObject:overwrites forKey:@"permissionOverwrites"];
     }
     [aCoder encodeInteger:self.type             forKey:@"type"];
     [aCoder encodeInteger:self.position         forKey:@"position"];
@@ -1587,13 +1858,13 @@ static NSArray *DCUnpackChannelOverwrites(NSData *data) {
     CFAbsoluteTime decodeStart = DCCacheGuildProfileBegin();
     self = [super init];
     if (self) {
+        self.mentionCount      = [aDecoder decodeIntegerForKey:@"mentionCount"];
         self.snowflake         = [aDecoder decodeObjectForKey:@"snowflake"];
         id decodedParentID     = [aDecoder decodeObjectForKey:@"parentID"];
         self.parentID          = [decodedParentID isKindOfClass:[NSString class]] ? decodedParentID : nil;
         self.name              = [aDecoder decodeObjectForKey:@"name"];
         self.lastMessageId     = [aDecoder decodeObjectForKey:@"lastMessageId"];
         self.lastReadMessageId = [aDecoder decodeObjectForKey:@"lastReadMessageId"];
-        self.mentionCount      = [aDecoder decodeIntegerForKey:@"mentionCount"];
         self.muted             = [aDecoder decodeBoolForKey:@"muted"];
         self.readable          = [aDecoder containsValueForKey:@"readable"]
             ? [aDecoder decodeBoolForKey:@"readable"] : YES;
@@ -1606,12 +1877,14 @@ static NSArray *DCUnpackChannelOverwrites(NSData *data) {
                 [NSException raise:NSInvalidArgumentException
                             format:@"Invalid compact channel permission cache type"];
             }
-            NSArray *restored = DCUnpackChannelOverwrites(compact);
-            if (!restored) {
+            if (!DCValidatePackedOverwrites(compact)) {
                 [NSException raise:NSInvalidArgumentException
                             format:@"Invalid compact channel permission cache data"];
             }
-            self.permissionOverwrites = restored;
+            self.packedPermissionOverwrites = [compact copy];
+            ++DCCompactOverwritesDecodedChannels;
+            DCCompactOverwritesDecodedEntries += ([compact length] - 5) / 25;
+            DCCompactOverwritesDecodedBytes += [compact length];
         } else {
             id decodedOverwrites = [aDecoder decodeObjectForKey:@"permissionOverwrites"];
             self.permissionOverwrites = [decodedOverwrites isKindOfClass:[NSArray class]]

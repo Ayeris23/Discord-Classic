@@ -73,10 +73,10 @@
 }
 
 - (NSString *)displayName {
-    if (self.relationshipNickname.length) return self.relationshipNickname;
-    if (self.globalName && self.globalName.length > 0) {
-        return self.globalName;
-    }
+    NSString *nickname = self.relationshipNickname;
+    if (nickname.length) return nickname;
+    NSString *globalName = self.globalName;
+    if (globalName.length) return globalName;
     return self.username;
 }
 

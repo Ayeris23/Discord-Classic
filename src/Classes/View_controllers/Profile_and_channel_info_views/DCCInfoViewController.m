@@ -82,6 +82,10 @@ static const CGFloat DCMemberListActionButtonHeight = 30.0f;
                                              object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self
                                            selector:@selector(handleReloadUser:)
+                                               name:@"USER AVATAR UPDATED"
+                                             object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(handleReloadUser:)
                                                name:@"USER_PRESENCE_UPDATED"
                                              object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self

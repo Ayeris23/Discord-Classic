@@ -235,7 +235,7 @@ typedef NS_ENUM(uint64_t, DCGatewayCapabilities) {
 
 @interface DCServerCommunicator : NSObject<UIAlertViewDelegate>
 
-@property (strong, nonatomic) WSWebSocket* websocket;
+@property (strong, atomic) WSWebSocket* websocket;
 @property (strong, nonatomic) NSDate *lastHeartbeatAckDate;
 @property (strong, nonatomic) NSString* token;
 @property (assign, nonatomic) BOOL dataSaver;
@@ -250,13 +250,16 @@ typedef NS_ENUM(uint64_t, DCGatewayCapabilities) {
 @property (strong, nonatomic) NSMutableDictionary* channels;
 @property (strong, nonatomic) NSMutableDictionary* loadedUsers;
 @property (strong, nonatomic) NSMutableDictionary* loadedRoles;
+@property (strong, atomic) NSDictionary *cachedRoleGuilds;
 @property (strong, nonatomic) NSMutableDictionary* loadedEmojis;
+@property (strong, atomic) NSDictionary *cachedEmojiGuilds;
+- (DCEmoji *)cachedEmojiNamed:(NSString *)name;
 @property (strong, nonatomic) NSMutableArray *cachedDisplayLayout;
 
 @property (strong, nonatomic) DCGuild* selectedGuild;
 @property (strong, nonatomic) DCChannel* selectedChannel;
 
-@property (assign, nonatomic) BOOL didAuthenticate;
+@property (assign, atomic) BOOL didAuthenticate;
 @property (assign, nonatomic) BOOL readyReadStateAvailable;
 
 @property (nonatomic) dispatch_queue_t accessQueue;
@@ -264,6 +267,9 @@ typedef NS_ENUM(uint64_t, DCGatewayCapabilities) {
 + (DCServerCommunicator*)sharedInstance;
 - (void)description;
 - (void)startCommunicator;
+- (void)beginColdStartConnection;
+- (void)finishColdStartConnection;
+- (BOOL)isColdResumePending;
 - (void)refreshWithFreshReady;
 - (void)reconnect;
 // RESUME requires a complete cached guild/user baseline for the saved sequence.
@@ -291,14 +297,17 @@ typedef NS_ENUM(uint64_t, DCGatewayCapabilities) {
 - (NSDictionary *)loadedUsersSnapshot;
 - (void)mergeCachedUsers:(NSDictionary *)cachedUsers;
 - (void)finishCachedUserHydration;
+- (BOOL)isReadyReconciliationInProgress;
 - (NSDictionary *)cachedGuildProfileForUser:(DCUser *)user guildID:(NSString *)guildID;
 - (void)restoreCachedGuildProfiles:(NSDictionary *)profiles guildID:(NSString *)guildID;
 - (void)updateDirectMessageNameForChannel:(DCChannel *)channel recipient:(DCUser *)recipient;
 - (DCRole *)roleForSnowflake:(NSString *)snowflake;
 - (void)setRole:(DCRole *)role forSnowflake:(NSString *)snowflake;
 - (DCEmoji *)emojiForSnowflake:(NSString *)snowflake;
+- (DCEmoji *)emojiForSnowflake:(NSString *)snowflake name:(NSString *)name animated:(BOOL)animated;
 - (void)setEmoji:(DCEmoji *)emoji forSnowflake:(NSString *)snowflake;
 - (void)registerPushToken:(NSString *)token;
+- (void)recordRetrievedMessageID:(NSString *)messageID forChannel:(DCChannel *)channel;
 - (DCChannel *)registerCreatedDirectMessageFromResponse:(NSDictionary *)response;
 - (void)handleChannelCreateWithData:(NSDictionary *)data;
 - (void)requestMemberChunkForUserIds:(NSArray *)userIds inGuild:(NSString *)guildId;

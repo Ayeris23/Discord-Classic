@@ -11,6 +11,7 @@
 #import "DCInterfaceStyle.h"
 #import "DCActionSheetPresenter.h"
 #import "DCChatViewController.h"
+#import "DCAppDelegate.h"
 #import "DCPinnedMessagesViewController.h"
 #import "DCThreadsViewController.h"
 #import "DCChatMessageRenderer.h"
@@ -127,6 +128,7 @@
 @property (nonatomic, assign) NSUInteger reconcileGeneration;
 @property (nonatomic, copy) NSString *reconcilingChannelID;
 @property (nonatomic, assign) BOOL restoringWindowPosition;
+@property (nonatomic, assign) BOOL transitioningChatWindow;
 @property (nonatomic, copy) NSString *unreadBoundaryChannelID;
 @property (nonatomic, copy) NSString *unreadBoundaryReadID;
 @property (nonatomic, assign) BOOL unreadPositionUserIntervened;
@@ -1857,6 +1859,7 @@ static dispatch_queue_t chat_presentation_queue;
 }
 
 - (void)viewWillAppear:(BOOL)animated {
+    DC_LAUNCH_SCOPE("chat viewWillAppear");
     [super viewWillAppear:animated];
 
     if (self.readOnlyMessageListMode) return;
@@ -1893,6 +1896,12 @@ static dispatch_queue_t chat_presentation_queue;
 }
 
 - (void)viewDidAppear:(BOOL)animated {
+    DC_LAUNCH_SCOPE("chat viewDidAppear");
+    static BOOL didLogFirstAppearance = NO;
+    if (!didLogFirstAppearance) {
+        didLogFirstAppearance = YES;
+        DCPerfLog(@"LaunchPerf", @"chat first viewDidAppear (lifecycle proxy)");
+    }
     [super viewDidAppear:animated];
 
     if (self.readOnlyMessageListMode) {
@@ -1948,12 +1957,9 @@ static dispatch_queue_t chat_presentation_queue;
         }
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                       dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-            CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
-            [[DCMarkdownParser sharedParser] prewarmReusableMatchers];
-            [NSString prewarmEmojizeLookup];
-            NSLog(@"[ChatPerf] Markdown/Emojize prewarm %.3fs",
-                  CFAbsoluteTimeGetCurrent() - start);
+                       dispatch_get_main_queue(), ^{
+            DCAppDelegate *delegate = (DCAppDelegate *)[UIApplication sharedApplication].delegate;
+            [delegate scheduleChatParserPrewarm];
         });
     });
 
@@ -1969,6 +1975,7 @@ static dispatch_queue_t chat_presentation_queue;
 }
 
 - (void)viewDidLoad {
+    DC_LAUNCH_SCOPE("chat viewDidLoad");
     [super viewDidLoad];
 
     if ([DCTools isOriginalIPad]) {
@@ -2108,6 +2115,10 @@ static dispatch_queue_t chat_presentation_queue;
     [NSNotificationCenter.defaultCenter addObserver:self
                                            selector:@selector(handleReloadUser:)
                                                name:@"RELOAD USER DATA"
+                                             object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(handleAvatarUpdate:)
+                                               name:@"USER AVATAR UPDATED"
                                              object:nil];
 
     [NSNotificationCenter.defaultCenter addObserver:self
@@ -2332,6 +2343,7 @@ static dispatch_queue_t chat_presentation_queue;
 }
 
 - (void)viewDidLayoutSubviews {
+    DC_LAUNCH_SCOPE("chat viewDidLayoutSubviews");
     [super viewDidLayoutSubviews];
     if (self.readOnlyMessageListMode) {
         self.chatTableView.frame = self.view.bounds;
@@ -2431,6 +2443,10 @@ static dispatch_queue_t chat_presentation_queue;
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(handleReloadUser:)
                                                  name:@"RELOAD USER DATA"
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleAvatarUpdate:)
+                                                 name:@"USER AVATAR UPDATED"
                                                object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(handleReloadMessage:)
@@ -2819,7 +2835,8 @@ static dispatch_queue_t chat_presentation_queue;
 }
 
 - (void)acknowledgeNewestMessageIfFollowingLiveTail {
-    if (!DCServerCommunicator.sharedInstance.readyReadStateAvailable ||
+    if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive ||
+        !DCServerCommunicator.sharedInstance.readyReadStateAvailable ||
         !self.unreadEntryStateVerified ||
         (self.unreadBoundaryReadID.length && !self.unreadInitialPositionComplete)) {
         return;
@@ -2850,14 +2867,15 @@ static dispatch_queue_t chat_presentation_queue;
     }
 
     if (newestRowVisible) self.unreadRequiresLiveEdgeGesture = NO;
-    channel.lastMessageId = newestMessage.snowflake;
+    [DCServerCommunicator.sharedInstance recordRetrievedMessageID:newestMessage.snowflake forChannel:channel];
     // Keep this controller's local boundary intact so the marker can remain
     // visible for the rest of the current visit. On the next channel entry,
     // the boundary is rebuilt from the API-backed lastReadMessageId, so this
     // already-read marker cannot return.
 
-    if ([channel.lastReadMessageId isEqualToString:newestMessage.snowflake] &&
-        channel.mentionCount == 0 && !channel.unread) {
+    NSComparisonResult readOrder = DCCompareMessageIDs(channel.lastReadMessageId, newestMessage.snowflake);
+    if (readOrder == NSOrderedDescending ||
+        (readOrder == NSOrderedSame && channel.mentionCount == 0 && !channel.unread)) {
         return;
     }
     [channel ackMessage:newestMessage.snowflake];
@@ -3322,14 +3340,31 @@ static dispatch_queue_t chat_presentation_queue;
 
 - (void)handleReady {
     assertMainThread();
+#ifdef DEBUG
+    CFTimeInterval started = DCPerfNow();
+#endif
     [self invalidatePendingMessageLoads];
     self.unreadEntryStateVerified = YES;
+#ifdef DEBUG
+    CFTimeInterval activationStarted = DCPerfNow();
+#endif
     [self activateSelectedChannel];
+#ifdef DEBUG
+    CFTimeInterval activationElapsed = DCPerfNow() - activationStarted;
+    CFTimeInterval identityStarted = DCPerfNow();
+#endif
     [self refreshVisibleMemberIdentityForUser:nil];
+#ifdef DEBUG
+    CFTimeInterval identityElapsed = DCPerfNow() - identityStarted;
+#endif
     if (DCServerCommunicator.sharedInstance.readyReadStateAvailable && self.currentWindow &&
         !self.readOnlyMessageListMode)
         [[DCMessageStore sharedInstance] scheduleCheckpointForWindow:self.currentWindow];
     [self acknowledgeNewestMessageIfFollowingLiveTail];
+#ifdef DEBUG
+    DCPerfLog(@"SchedulingPerf", @"chat READY observer total %.3fs activation %.3fs identity %.3fs",
+              DCPerfNow() - started, activationElapsed, identityElapsed);
+#endif
 }
 
 - (void)handleForwardReconcile {
@@ -3658,6 +3693,7 @@ static dispatch_queue_t chat_presentation_queue;
 }
 
 - (void)activateSelectedChannel {
+    DC_LAUNCH_SCOPE("chat activateSelectedChannel");
     NSAssert([NSThread isMainThread], @"Must activate channel on main thread");
     [self hideChatLookupAnimated:NO];
 
@@ -3688,6 +3724,7 @@ static dispatch_queue_t chat_presentation_queue;
         [[DCMessageStore sharedInstance] checkpointWindow:previousWindow];
     }
 
+    self.transitioningChatWindow = YES;
     [self syncWindowForSelectedChannel];
     BOOL repairedWindow = [self removeDuplicateMessagesFromWindow:self.currentWindow];
 
@@ -3781,11 +3818,14 @@ static dispatch_queue_t chat_presentation_queue;
                                          viewportY:manualAnchorY];
     }
     self.restoringWindowPosition = NO;
+    self.transitioningChatWindow = NO;
     [self updateJumpToPresentButtonVisibility];
 
     /* reloadData does not imply a subsequent scroll event.  Rehydrate once the
      * new/returning channel's visible cells have settled into final geometry. */
     dispatch_async(dispatch_get_main_queue(), ^{
+        [self concealSpoilersOutsideVisibleChatCells];
+        [self updateMessageEdgeLoadingIndicators];
         [self updateVisibleChatMediaResidency];
     });
 
@@ -3842,6 +3882,30 @@ static dispatch_queue_t chat_presentation_queue;
     }
 
     [self handleForwardReconcile];
+}
+
+- (void)handleAvatarUpdate:(NSNotification *)notification {
+    DCUser *user = notification.object;
+    if (![user isKindOfClass:[DCUser class]] || !user.snowflake.length ||
+        ![self.currentWindow.channelSnowflake isEqualToString:[self messageRenderingChannel].snowflake]) return;
+    for (NSIndexPath *path in [self.chatTableView indexPathsForVisibleRows]) {
+        NSInteger index = [self modelIndexForRow:path.row];
+        if (index < 0 || index >= (NSInteger)self.messages.count) continue;
+        DCMessage *message = self.messages[index];
+        DCChatTableCell *cell = (id)[self.chatTableView cellForRowAtIndexPath:path];
+        if (![cell isKindOfClass:[DCChatTableCell class]] ||
+            ![cell.messageSnowflake isEqualToString:message.snowflake]) continue;
+        if ([message.author.snowflake isEqualToString:user.snowflake]) {
+            UIImage *avatar = [self avatarImageForUser:message.author];
+            if (avatar.size.width > 0 && cell.profileImage.image != avatar)
+                cell.profileImage.image = avatar;
+        }
+        if ([message.referencedMessage.author.snowflake isEqualToString:user.snowflake]) {
+            UIImage *avatar = [self avatarImageForUser:message.referencedMessage.author];
+            if (avatar.size.width > 0 && cell.referencedProfileImage.image != avatar)
+                cell.referencedProfileImage.image = avatar;
+        }
+    }
 }
 
 - (void)handleReloadUser:(NSNotification *)notification {
@@ -3982,7 +4046,7 @@ static dispatch_queue_t chat_presentation_queue;
 }
 
 - (void)updateVisibleChatMediaResidencyAllowLoading:(BOOL)allowLoading {
-    if (!self.chatTableView) return;
+    if (!self.chatTableView || self.transitioningChatWindow) return;
     for (DCChatTableCell *cell in [self.chatTableView visibleCells]) {
         [self updateChatMediaResidencyForCell:cell allowLoading:allowLoading];
     }
@@ -6540,7 +6604,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)concealSpoilersOutsideVisibleChatCells {
-    if (![DCChatSpoilerView hasRevealedSpoilers]) return;
+    if (self.transitioningChatWindow || ![DCChatSpoilerView hasRevealedSpoilers]) return;
 
     NSMutableSet *visibleKeys = [NSMutableSet set];
     for (UITableViewCell *tableCell in [self.chatTableView visibleCells]) {
@@ -7205,7 +7269,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
-    if (scrollView != self.chatTableView) {
+    if (scrollView != self.chatTableView || self.transitioningChatWindow) {
         return;
     }
     if (self.readOnlyMessageListMode) {

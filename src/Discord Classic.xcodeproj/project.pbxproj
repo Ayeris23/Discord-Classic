@@ -576,6 +576,8 @@
 		3F185BED30B52E8A00BD547E /* FieldSquare.png in Resources */ = {isa = PBXBuildFile; fileRef = 3F185BEB30B52E8A00BD547E /* FieldSquare.png */; };
 		3F1C16D930B4DA6E00EE8E0C /* DCChatLookupView.m in Sources */ = {isa = PBXBuildFile; fileRef = 3F1C16D830B4DA6E00EE8E0C /* DCChatLookupView.m */; };
 		3F1C16DC30B4ED7F00EE8E0C /* DCThreadCreateViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = 3F1C16DB30B4ED7F00EE8E0C /* DCThreadCreateViewController.m */; };
+		3F60F8AA30DAD4BF0087E063 /* emoji-shortcodes.plist in Resources */ = {isa = PBXBuildFile; fileRef = 3F60F8A930DAD4BF0087E063 /* emoji-shortcodes.plist */; };
+		3F77A4D530D9C2E300A04CC9 /* DCEmojiStore.m in Sources */ = {isa = PBXBuildFile; fileRef = 3F77A4D430D9C2E300A04CC9 /* DCEmojiStore.m */; };
 		3FF9165130B3DB40004898C0 /* DCPinnedMessagesViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = 3FF9165030B3DB40004898C0 /* DCPinnedMessagesViewController.m */; };
 		3FF9165430B3E227004898C0 /* DCChatMessageRenderer.m in Sources */ = {isa = PBXBuildFile; fileRef = 3FF9165330B3E227004898C0 /* DCChatMessageRenderer.m */; };
 		3FF9165730B423CA004898C0 /* DCThreadsViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = 3FF9165630B423CA004898C0 /* DCThreadsViewController.m */; };
@@ -1436,6 +1438,9 @@
 		3F1C16D830B4DA6E00EE8E0C /* DCChatLookupView.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DCChatLookupView.m; sourceTree = "<group>"; };
 		3F1C16DA30B4ED7F00EE8E0C /* DCThreadCreateViewController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = DCThreadCreateViewController.h; sourceTree = "<group>"; };
 		3F1C16DB30B4ED7F00EE8E0C /* DCThreadCreateViewController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DCThreadCreateViewController.m; sourceTree = "<group>"; };
+		3F60F8A930DAD4BF0087E063 /* emoji-shortcodes.plist */ = {isa = PBXFileReference; lastKnownFileType = file.bplist; path = "emoji-shortcodes.plist"; sourceTree = "<group>"; };
+		3F77A4D330D9C2E300A04CC9 /* DCEmojiStore.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = DCEmojiStore.h; sourceTree = "<group>"; };
+		3F77A4D430D9C2E300A04CC9 /* DCEmojiStore.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DCEmojiStore.m; sourceTree = "<group>"; };
 		3FF9164F30B3DB40004898C0 /* DCPinnedMessagesViewController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = DCPinnedMessagesViewController.h; sourceTree = "<group>"; };
 		3FF9165030B3DB40004898C0 /* DCPinnedMessagesViewController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = DCPinnedMessagesViewController.m; sourceTree = "<group>"; };
 		3FF9165230B3E227004898C0 /* DCChatMessageRenderer.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = DCChatMessageRenderer.h; sourceTree = "<group>"; };
@@ -2016,6 +2021,7 @@
 		2F1121422F4EA02F00159D64 /* Emojize */ = {
 			isa = PBXGroup;
 			children = (
+				3F60F8A930DAD4BF0087E063 /* emoji-shortcodes.plist */,
 				2F1121432F4EA02F00159D64 /* emoji.json */,
 				2F1121442F4EA02F00159D64 /* NSString+Emojize.h */,
 				2F1121452F4EA02F00159D64 /* NSString+Emojize.m */,
@@ -2652,6 +2658,8 @@
 		2FD079AF2F6E79650021205C /* Content_Management */ = {
 			isa = PBXGroup;
 			children = (
+				3F77A4D330D9C2E300A04CC9 /* DCEmojiStore.h */,
+				3F77A4D430D9C2E300A04CC9 /* DCEmojiStore.m */,
 				2F32F3E230551A80003BF841 /* DCContentPurgeManager.h */,
 				2F32F3E330551A80003BF841 /* DCContentPurgeManager.m */,
 				2F32F3DB3029AFC3003BF841 /* DCChatMediaManager.h */,
@@ -3237,6 +3245,7 @@
 				2F1121032F4E913F00159D64 /* DirectMessages.png in Resources */,
 				3F078B3630B77C18006253AD /* NotoSansSymbols2-Regular.ttf in Resources */,
 				2FFA38C22F95E11500E67A40 /* icon58.png in Resources */,
+				3F60F8AA30DAD4BF0087E063 /* emoji-shortcodes.plist in Resources */,
 				2F1120C72F4E913F00159D64 /* DefaultAvatar3@2x.png in Resources */,
 				2F1120912F4E913F00159D64 /* CBarButtonMap.png in Resources */,
 				2F1120BD2F4E913F00159D64 /* C-Xbox@2x.png in Resources */,
@@ -3551,6 +3560,7 @@
 				2FFA39612F987C2C00E67A40 /* DTCoreTextGlyphRun.m in Sources */,
 				2F1122F12F4EA03000159D64 /* UIButton+WebCache.m in Sources */,
 				2FFA39862F987C2C00E67A40 /* NSCoder+DTCompatibility.m in Sources */,
+				3F77A4D530D9C2E300A04CC9 /* DCEmojiStore.m in Sources */,
 				2FFA39682F987C2C00E67A40 /* DTCSSListStyle.m in Sources */,
 				2F1122922F4EA03000159D64 /* enc_sse2.c in Sources */,
 				2FFA397E2F987C2C00E67A40 /* DTVideoTextAttachment.m in Sources */,

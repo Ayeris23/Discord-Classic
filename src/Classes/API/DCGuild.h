@@ -14,6 +14,8 @@
 #import <UIKit/UIKit.h>
 #import "DCTools.h"
 
+@class DCEmojiStore;
+
 @interface DCGuild : NSObject<NSCoding>
 // ID/snowflake
 @property (strong, nonatomic) DCSnowflake* snowflake;
@@ -63,6 +65,14 @@
 @property (strong, nonatomic) NSMutableArray* userRoles;
 // Emojis in the guild
 @property (strong, nonatomic) NSMutableDictionary* emojis;
+@property (strong, atomic) DCEmojiStore *emojiStore;
+- (NSArray *)deferredEmojiIDs;
+- (NSDictionary *)roleRecordsSnapshot;
+// Shared digest state belongs to a single immutable metadata revision.
+@property (atomic, strong) NSMutableDictionary *channelFingerprintState;
+@property (atomic, strong) NSMutableDictionary *roleFingerprintState;
+- (void)refreshMetadataFingerprintStates;
+- (void)restoreRoleRecords:(NSDictionary *)records;
 
 - (void)checkIfRead;
 - (NSArray *)channelsSnapshot;

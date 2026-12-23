@@ -188,6 +188,7 @@ static NSArray *DCNormalizeFetchedMessages(NSArray *messages,
     }
     if (window) return window;
 
+    DC_LAUNCH_SCOPE("message window cache restore");
     CFAbsoluteTime windowLoadStart = CFAbsoluteTimeGetCurrent();
     DCChannelWindow *loadedWindow = [[DCCacheManager sharedInstance]
         loadMessageWindowForChannel:channelSnowflake];

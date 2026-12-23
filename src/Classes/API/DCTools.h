@@ -6,6 +6,9 @@
 //  Copyright (c) 2018 bag.xml. All rights reserved.
 //
 
+#ifndef DC_TOOLS_H
+#define DC_TOOLS_H
+
 #import <AVFoundation/AVFoundation.h>
 #import <objc/NSObjCRuntime.h>
 #import <Foundation/Foundation.h>
@@ -24,6 +27,23 @@
 #else
 #define DBGLOG(...) do { if (0) NSLog(__VA_ARGS__); } while (0)
 #endif
+
+// Monotonic diagnostics shared by the launch and gateway paths.
+CFTimeInterval DCPerfNow(void);
+void DCPerfLog(NSString *category, NSString *format, ...) NS_FORMAT_FUNCTION(2, 3);
+void DCLaunchPerfFinish(void);
+BOOL DCLaunchPerfIsActive(void);
+typedef struct {
+    const char *name;
+    CFTimeInterval started;
+} DCLaunchPerfScope;
+DCLaunchPerfScope DCLaunchPerfBegin(const char *name);
+void DCLaunchPerfEnd(DCLaunchPerfScope *scope);
+#define DC_LAUNCH_SCOPE(name) \
+    DCLaunchPerfScope dcLaunchScope __attribute__((cleanup(DCLaunchPerfEnd))) = DCLaunchPerfBegin(name)
+#define DC_LAUNCH_MARK(...) do { \
+    if (DCLaunchPerfIsActive()) DCPerfLog(@"LaunchPerf", __VA_ARGS__); \
+} while (0)
 
 #define TICK(var)   NSDate *tick_##var = [NSDate date]
 #define TOCK(var)   NSTimeInterval tick_end_##var = -[tick_##var timeIntervalSinceNow] * 1000.0; if (tick_end_##var > 16.6666666667) NSLog(@"%s @ %s: Time: %f ms (%f frames)", __PRETTY_FUNCTION__, #var, tick_end_##var, tick_end_##var / 16.6666666667)
@@ -116,9 +136,12 @@ typedef NSString DCSnowflake;
 + (DCRole *)convertJsonRole:(NSDictionary *)jsonRole cache:(BOOL)cache;
 + (NSString *)parseMessage:(NSString *)messageString withGuild:(DCGuild *)guild;
 + (void)getUserAvatar:(DCUser *)user;
++ (void)getRawUserAvatar:(DCUser *)user;
 + (UIImage *)cachedUserAvatar:(DCUser *)user inGuild:(DCGuild *)guild;
 + (void)getUserAvatar:(DCUser *)user inGuild:(DCGuild *)guild;
 + (void)purgeGuildAvatarCache;
 
 + (void)joinGuild:(NSString *)inviteCode;
 @end
+
+#endif /* DC_TOOLS_H */

@@ -1738,24 +1738,9 @@ static BOOL DCMarkdownGuildsMatch(DCGuild *a, DCGuild *b) {
         NSString *emojiID   = [string.string substringWithRange:[match rangeAtIndex:3]];
         NSString *emojiName = [string.string substringWithRange:[match rangeAtIndex:2]];
         BOOL animated       = [match rangeAtIndex:1].length > 0;
-        DCEmoji *emoji      = [DCServerCommunicator.sharedInstance emojiForSnowflake:emojiID];
-
-        /*
-         * The Discord token contains everything required to resolve the CDN
-         * object.  Do not require READY/guild emoji state to exist first: a
-         * cold-restored chat is intentionally rendered before IDENTIFY/READY,
-         * and external emojis may not belong to the selected guild anyway.
-         */
-        if (!emoji) {
-            emoji = [DCEmoji new];
-            emoji.snowflake = emojiID;
-            emoji.name = emojiName;
-            emoji.animated = animated;
-            [DCServerCommunicator.sharedInstance setEmoji:emoji forSnowflake:emojiID];
-        } else {
-            if (!emoji.name.length) emoji.name = emojiName;
-            emoji.animated = animated;
-        }
+        DCEmoji *emoji = [DCServerCommunicator.sharedInstance emojiForSnowflake:emojiID
+                                                                          name:emojiName
+                                                                      animated:animated];
 
         // SDWebImage handles the disk hit/miss.  If it completes later, the
         // existing EMOJI IMAGE READY notification relayouts visible cells.

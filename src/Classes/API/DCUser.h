@@ -21,10 +21,10 @@ typedef NS_ENUM(NSInteger, DCUserStatus) {
 @class DCGuild;
 
 @interface DCUser : NSObject
-@property (strong, nonatomic) DCSnowflake* snowflake;
-@property (strong, nonatomic) NSString* username;
-@property (strong, nonatomic) NSString* globalName;
-@property (copy, nonatomic) NSString *relationshipNickname;
+@property (strong, atomic) DCSnowflake* snowflake;
+@property (strong, atomic) NSString* username;
+@property (strong, atomic) NSString* globalName;
+@property (copy, atomic) NSString *relationshipNickname;
 @property (assign, nonatomic) BOOL globalNameResolved;
 @property (strong, nonatomic) NSMutableDictionary* guildNicknames;
 @property (strong, nonatomic) NSMutableDictionary* guildAvatarIDs;

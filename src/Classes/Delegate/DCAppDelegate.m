@@ -25,15 +25,113 @@
 #import "DCMenuViewController.h"
 #import "APLSlideMenuViewController.h"
 #import "DCChatViewController.h"
+#import "DCMarkdownParser.h"
+#import "NSString+Emojize.h"
 #import "DCTools.h"
 #import "DCImageViewController.h"
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioSession.h>
 
+#if defined(DEBUG) && defined(__arm__) && !defined(__arm64__)
+#import <mach/mach.h>
+#import <mach/arm/thread_status.h>
+#import <libkern/OSAtomic.h>
+#import <pthread.h>
+#import <dlfcn.h>
+#import <string.h>
+
+static volatile int32_t DCRuntimeWatchActive = 0;
+static volatile int32_t DCRuntimeWatchAcknowledged = 0;
+
+static NSUInteger DCRuntimeCaptureMainStack(thread_t thread, uintptr_t low, uintptr_t high,
+                                          uintptr_t *frames, NSUInteger capacity) {
+    NSUInteger count = 0;
+    if (thread_suspend(thread) != KERN_SUCCESS) return 0;
+    arm_thread_state_t state;
+    mach_msg_type_number_t stateCount = ARM_THREAD_STATE_COUNT;
+    if (thread_get_state(thread, ARM_THREAD_STATE, (thread_state_t)&state, &stateCount) == KERN_SUCCESS) {
+#if __DARWIN_UNIX03
+        uintptr_t fp = state.__r[7];
+        frames[count++] = state.__pc;
+        frames[count++] = state.__lr;
+#else
+        uintptr_t fp = state.r[7];
+        frames[count++] = state.pc;
+        frames[count++] = state.lr;
+#endif
+        while (count < capacity && fp >= low && fp <= high - 2 * sizeof(uintptr_t) && !(fp & 3)) {
+            uintptr_t record[2];
+            vm_size_t bytes = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof(record),
+                                  (vm_address_t)record, &bytes) != KERN_SUCCESS || bytes != sizeof(record)) break;
+            if (!record[1]) break;
+            frames[count++] = record[1];
+            if (record[0] <= fp) break;
+            fp = record[0];
+        }
+    }
+    thread_resume(thread);
+    return count;
+}
+
+static void DCRuntimeWatchStart(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        thread_t mainThread = mach_thread_self();
+        uintptr_t high = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+        uintptr_t low = high - pthread_get_stacksize_np(pthread_self());
+        dispatch_queue_t queue = dispatch_queue_create("discord.runtime.watch", DISPATCH_QUEUE_SERIAL);
+        static dispatch_source_t timer;
+        timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+        __block CFAbsoluteTime queued = 0;
+        __block NSUInteger samples = 0;
+        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), NSEC_PER_SEC / 2, NSEC_PER_SEC / 10);
+        dispatch_source_set_event_handler(timer, ^{
+            if (!OSAtomicAdd32Barrier(0, &DCRuntimeWatchActive)) return;
+            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+            if (!queued || OSAtomicAdd32Barrier(0, &DCRuntimeWatchAcknowledged)) {
+                if (samples) NSLog(@"[RuntimeStack] main recovered after %.3fs (upper bound)", now - queued);
+                queued = now;
+                samples = 0;
+                OSAtomicAnd32Barrier(0, (volatile uint32_t *)&DCRuntimeWatchAcknowledged);
+                dispatch_async(dispatch_get_main_queue(), ^{ OSAtomicOr32Barrier(1, (volatile uint32_t *)&DCRuntimeWatchAcknowledged); });
+                return;
+            }
+            CFTimeInterval elapsed = now - queued;
+            if (samples >= 5 || elapsed < (1U << samples)) return;
+            uintptr_t frames[20];
+            NSUInteger count = DCRuntimeCaptureMainStack(mainThread, low, high, frames, 20);
+            samples++;
+            @autoreleasepool {
+                NSMutableString *line = [NSMutableString stringWithFormat:@"[RuntimeStack] main wait %.3fs sample %lu frames %lu", elapsed, (unsigned long)samples, (unsigned long)count];
+                for (NSUInteger i = 0; i < count; i++) {
+                    uintptr_t address = frames[i] & ~(uintptr_t)1;
+                    Dl_info info;
+                    if (dladdr((void *)address, &info) && info.dli_fbase) {
+                        const char *image = info.dli_fname ? strrchr(info.dli_fname, '/') : NULL;
+                        [line appendFormat:@" | %lu %s+0x%lx %s", (unsigned long)i, image ? image + 1 : (info.dli_fname ?: "?"), (unsigned long)(address - (uintptr_t)info.dli_fbase), info.dli_sname ?: "?"];
+                    } else [line appendFormat:@" | %lu 0x%lx", (unsigned long)i, (unsigned long)address];
+                }
+                NSLog(@"%@", line);
+            }
+        });
+        dispatch_resume(timer);
+    });
+}
+#endif
+
 @interface DCAppDelegate ()
 @property (assign, nonatomic) BOOL shouldReload;
 @property (strong, nonatomic) NSMutableDictionary *badgeMentionsByChannel;
 @property (assign, nonatomic) NSInteger totalBadgeMentions;
+@property (nonatomic, copy) NSString *coldStartHydrationToken;
+@property (nonatomic, strong) NSArray *coldStartIconGuilds;
+@property (nonatomic, assign) BOOL coldStartHydrationPending;
+@property (nonatomic, assign) BOOL remoteNotificationRegistrationPending;
+@property (nonatomic, assign) BOOL coldStartPriorityPending;
+@property (nonatomic, assign) BOOL chatParserPrewarmPending;
+@property (nonatomic, assign) BOOL coldStartPriorityTimerScheduled;
+@property (nonatomic, copy) void (^pendingCachedUserPublication)(void);
 @end
 
 static volatile int32_t DCConsoleLogEnabledFlag = 0;
@@ -170,8 +268,7 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
     return UIInterfaceOrientationMaskPortrait;
 }
 
-- (DCMenuViewController *)mainMenuViewController {
-    UIViewController *root = self.window.rootViewController;
+- (DCMenuViewController *)mainMenuViewControllerForRoot:(UIViewController *)root {
     UIViewController *menuContainer = root;
 
     if ([root isKindOfClass:[APLSlideMenuViewController class]]) {
@@ -217,8 +314,8 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
 
 // Restore the last server/DM list from the already-decoded cached guild graph
 // before the menu is ever presented. A missing saved snowflake means DMs.
-- (void)restoreCachedMenuGuildSelectionIfPossible {
-    DCMenuViewController *menu = [self mainMenuViewController];
+- (void)restoreCachedMenuGuildSelectionIfPossibleForRoot:(UIViewController *)root {
+    DCMenuViewController *menu = [self mainMenuViewControllerForRoot:root];
     if (!menu) return;
 
     NSString *savedGuildID = [[DCCacheManager sharedInstance] loadLastSelectedGuildID];
@@ -256,8 +353,8 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
 }
 
 // Build the initial navigation state before UIKit presents the storyboard.
-- (BOOL)restoreCachedChatNavigationStackIfPossible {
-    if (self.experimental || self.hackyMode) {
+- (BOOL)restoreCachedChatNavigationStackIfPossibleForRoot:(UIViewController *)root {
+    if (self.hackyMode) {
         return NO;
     }
 
@@ -267,45 +364,39 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
         return NO;
     }
 
-    DCMenuViewController *menu = [self mainMenuViewController];
+    DCMenuViewController *menu = [self mainMenuViewControllerForRoot:root];
     if (!menu) {
         return NO;
     }
 
-    DCGuild *restoredGuild = nil;
-    DCChannel *restoredChannel = nil;
-    for (DCGuild *guild in DCServerCommunicator.sharedInstance.guilds) {
-        for (DCChannel *channel in [guild channelsSnapshot]) {
-            if ([channel.snowflake isEqualToString:channelID]) {
-                restoredGuild = guild;
-                restoredChannel = channel;
-                break;
-            }
+    DCServerCommunicator *communicator = DCServerCommunicator.sharedInstance;
+    DCChannel *restoredChannel = [communicator.channels objectForKey:channelID];
+    DCGuild *restoredGuild = restoredChannel.parentGuild;
+    if (!restoredChannel || !restoredGuild) return NO;
+
+    DCChatViewController *chat = nil;
+    if ([root isKindOfClass:[APLSlideMenuViewController class]]) {
+        UIViewController *content = ((APLSlideMenuViewController *)root).contentViewController;
+        if ([content isKindOfClass:[UINavigationController class]]) {
+            content = [[(UINavigationController *)content viewControllers] firstObject];
         }
-        if (restoredChannel) break;
+        if (![content isKindOfClass:[DCChatViewController class]]) return NO;
+        chat = (DCChatViewController *)content;
+    } else {
+        chat = [self mainSplitChatViewController];
     }
-
-    if (!restoredChannel) {
-        return NO;
-    }
-
-    menu.selectedGuild = restoredGuild;
-    menu.selectedChannel = restoredChannel;
-    DCServerCommunicator.sharedInstance.selectedGuild = restoredGuild;
-    DCServerCommunicator.sharedInstance.selectedChannel = restoredChannel;
-    [menu markColdChatRestoreHandled];
-
-    DCChatViewController *splitChat = [self mainSplitChatViewController];
-    if (splitChat) {
-        [DCInterfaceStyle setNavigationTitle:restoredChannel.name forItem:splitChat.navigationItem];
-        DBGLOG(@"[ColdStart] Preloaded split detail for chat %@", channelID);
+    if (chat) {
+        menu.selectedGuild = restoredGuild;
+        menu.selectedChannel = restoredChannel;
+        communicator.selectedGuild = restoredGuild;
+        communicator.selectedChannel = restoredChannel;
+        [menu markColdChatRestoreHandled];
+        [DCInterfaceStyle setNavigationTitle:restoredChannel.name forItem:chat.navigationItem];
+        DBGLOG(@"[ColdStart] Preloaded detail for chat %@", channelID);
         return YES;
     }
 
-    UIViewController *root = self.window.rootViewController;
-    if (![root isKindOfClass:[UINavigationController class]]) {
-        return NO;
-    }
+    if (![root isKindOfClass:[UINavigationController class]]) return NO;
 
     UINavigationController *navigationController =
         (UINavigationController *)root;
@@ -314,7 +405,6 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
         return NO;
     }
 
-    DCChatViewController *chat = nil;
     @try {
         UIViewController *candidate =
             [storyboard instantiateViewControllerWithIdentifier:
@@ -333,6 +423,11 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
         return NO;
     }
 
+    menu.selectedGuild = restoredGuild;
+    menu.selectedChannel = restoredChannel;
+    communicator.selectedGuild = restoredGuild;
+    communicator.selectedChannel = restoredChannel;
+    [menu markColdChatRestoreHandled];
     [DCInterfaceStyle setNavigationTitle:restoredChannel.name forItem:chat.navigationItem];
     [navigationController setViewControllers:
         [NSArray arrayWithObjects:menu, chat, nil]
@@ -342,90 +437,263 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
     return YES;
 }
 
-- (void)relinkCachedPrivateChannelsAfterUserHydration {
+- (BOOL)isCurrentHydrationToken:(NSString *)token {
+    return token.length && [self.coldStartHydrationToken isEqualToString:token] &&
+        [DCServerCommunicator.sharedInstance.token isEqualToString:token];
+}
+
+- (void)relinkCachedPrivateChannels:(NSArray *)channels fromIndex:(NSUInteger)index
+                             token:(NSString *)token changed:(NSUInteger)changed
+                             icons:(NSUInteger)icons {
+    if (![self isCurrentHydrationToken:token]) return;
     DCServerCommunicator *communicator = DCServerCommunicator.sharedInstance;
-    NSUInteger relinked = 0;
-    NSUInteger hydratedIcons = 0;
-    const NSUInteger DCColdStartDMIconHydrationLimit = 12;
-
-    for (DCGuild *guild in communicator.guilds) {
-        BOOL isPrivateGuild =
-            (guild.snowflake == nil && [guild.name isEqualToString:@"Direct Messages"]);
-        if (!isPrivateGuild) continue;
-
-        for (DCChannel *channel in [guild channelsSnapshot]) {
-            if (channel.recipientIDs.count == 0) continue;
-
-            NSMutableArray *recipients = [NSMutableArray array];
-            for (NSString *recipientID in channel.recipientIDs) {
-                DCUser *recipient = [communicator userForSnowflake:recipientID];
-                if (recipient) [recipients addObject:recipient];
-            }
-            channel.recipients = recipients;
-
-            NSMutableArray *users = [recipients mutableCopy];
-            DCUser *currentUser = [communicator userForSnowflake:communicator.snowflake];
-            if (currentUser) [users addObject:currentUser];
-            channel.users = users;
-
-            if (channel.type == DCChannelTypeDM && recipients.count == 1) {
-                DCUser *recipient = [recipients objectAtIndex:0];
-                [communicator updateDirectMessageNameForChannel:channel recipient:recipient];
-            }
-
-            if (recipients.count > 0 && hydratedIcons < DCColdStartDMIconHydrationLimit) {
-                DCHydrateCachedPrivateChannelIcon(channel);
-                hydratedIcons++;
-            } else if (!channel.icon) {
-                channel.icon = DCDefaultPrivateChannelIcon(channel);
-            }
-            relinked++;
+    CFTimeInterval started = DCPerfNow();
+    NSUInteger end = MIN(index + 8, channels.count);
+    for (NSUInteger i = index; i < end; i++) {
+        DCChannel *channel = [channels objectAtIndex:i];
+        if (!channel.recipientIDs.count || !channel.parentGuild ||
+            ![communicator.guilds containsObject:channel.parentGuild] ||
+            ![[channel.parentGuild channelsSnapshot] containsObject:channel]) continue;
+        NSMutableArray *recipients = [NSMutableArray array];
+        for (NSString *recipientID in channel.recipientIDs) {
+            DCUser *recipient = [communicator userForSnowflake:recipientID];
+            if (recipient) [recipients addObject:recipient];
         }
+        NSMutableArray *users = [recipients mutableCopy];
+        DCUser *currentUser = [communicator userForSnowflake:communicator.snowflake];
+        if (currentUser) [users addObject:currentUser];
+        BOOL same = channel.recipients.count == recipients.count && channel.users.count == users.count;
+        if (same) {
+            for (NSUInteger j = 0; j < recipients.count; j++)
+                if ([channel.recipients objectAtIndex:j] != [recipients objectAtIndex:j]) { same = NO; break; }
+            for (NSUInteger j = 0; same && j < users.count; j++)
+                if ([channel.users objectAtIndex:j] != [users objectAtIndex:j]) { same = NO; break; }
+        }
+        if (!same) {
+            channel.recipients = recipients;
+            channel.users = users;
+            changed++;
+        }
+        if (channel.type == DCChannelTypeDM && recipients.count == 1) {
+            NSString *oldName = channel.name;
+            [communicator updateDirectMessageNameForChannel:channel recipient:[recipients objectAtIndex:0]];
+            if (same && ![oldName isEqualToString:channel.name]) changed++;
+        }
+        if (recipients.count && icons < 12 && (!channel.icon || channel.icon == DCDefaultPrivateChannelIcon(channel))) {
+            DCHydrateCachedPrivateChannelIcon(channel);
+            icons++;
+        } else if (!channel.icon) {
+            channel.icon = DCDefaultPrivateChannelIcon(channel);
+        }
+        if (DCPerfNow() - started >= 0.008) { end = i + 1; break; }
     }
-
-    if (relinked > 0) {
-        DBGLOG(@"[ColdStart] Late-relinked %lu private channels after user hydration",
-               (unsigned long)relinked);
-        [NSNotificationCenter.defaultCenter
-            postNotificationName:@"RELOAD CHANNEL LIST" object:nil];
+    CFTimeInterval elapsed = DCPerfNow() - started;
+    if (elapsed >= 0.012) DCPerfLog(@"HydrationPerf", @"private relink slice %.3fs", elapsed);
+    if (end < channels.count) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            [self relinkCachedPrivateChannels:channels fromIndex:end token:token changed:changed icons:icons];
+        });
+    } else {
+        DCPerfLog(@"HydrationPerf", @"private relink %lu checked %lu changed %lu icons", (unsigned long)channels.count, (unsigned long)changed, (unsigned long)icons);
+        if (changed) [NSNotificationCenter.defaultCenter postNotificationName:@"RELOAD CHANNEL LIST" object:nil];
+        [communicator finishCachedUserHydration];
     }
+}
 
-    // Restored message snapshots already carry their authors' basic display
-    // metadata, so avoid an expensive whole-chat reload here. Live Gateway user
-    // events will continue to update visible cells through the existing path.
+- (void)publishCachedUsers:(NSDictionary *)cachedUsers keys:(NSArray *)keys
+                 fromIndex:(NSUInteger)index token:(NSString *)token
+                   started:(CFTimeInterval)started active:(CFTimeInterval)active {
+    if (![self isCurrentHydrationToken:token]) return;
+    DCServerCommunicator *communicator = DCServerCommunicator.sharedInstance;
+    CFTimeInterval sliceStarted = DCPerfNow();
+    NSUInteger end = MIN(index + 32, keys.count);
+    NSMutableDictionary *batch = [NSMutableDictionary dictionaryWithCapacity:end - index];
+    for (NSUInteger i = index; i < end; i++) {
+        NSString *key = [keys objectAtIndex:i];
+        [batch setObject:[cachedUsers objectForKey:key] forKey:key];
+    }
+    [communicator mergeCachedUsers:batch];
+    active += DCPerfNow() - sliceStarted;
+    if (end < keys.count) {
+        int64_t delay = [communicator isReadyReconciliationInProgress] ? 8 : 2;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            [self publishCachedUsers:cachedUsers keys:keys fromIndex:end token:token started:started active:active];
+        });
+        return;
+    }
+    DCPerfLog(@"HydrationPerf", @"user publication %lu records active %.3fs elapsed %.3fs", (unsigned long)keys.count, active, DCPerfNow() - started);
+    NSMutableArray *channels = [NSMutableArray array];
+    for (DCGuild *guild in communicator.guilds) {
+        if (!guild.snowflake && [guild.name isEqualToString:@"Direct Messages"])
+            [channels addObjectsFromArray:[guild channelsSnapshot]];
+    }
+    [self relinkCachedPrivateChannels:channels fromIndex:0 token:token changed:0 icons:0];
 }
 
 - (void)hydrateCachedUsersAfterFirstPaint {
+    NSString *token = [DCServerCommunicator.sharedInstance.token copy];
+    if (!token.length) return;
     DCCacheManager *cache = [DCCacheManager sharedInstance];
+    NSString *resumeAccountID = [DCServerCommunicator.sharedInstance isColdResumePending] ? [DCServerCommunicator.sharedInstance.currentUserInfo.id copy] : nil;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-        NSDictionary *cachedUsers = [cache loadCachedUsers];
-        if (cachedUsers.count == 0) {
+        @autoreleasepool {
+            NSDictionary *cachedUsers = [cache loadCachedUsersForAccountID:resumeAccountID];
+            NSArray *keys = [cachedUsers allKeys];
             dispatch_async(dispatch_get_main_queue(), ^{
-                [DCServerCommunicator.sharedInstance finishCachedUserHydration];
+                if (![self isCurrentHydrationToken:token]) return;
+                if (!keys.count) {
+                    if ([DCServerCommunicator.sharedInstance isColdResumePending])
+                        [cache invalidateGatewayCheckpoint];
+                    [DCServerCommunicator.sharedInstance finishCachedUserHydration];
+                    return;
+                }
+                __weak DCAppDelegate *weakSelf = self;
+                void (^publish)(void) = ^{
+                    DCAppDelegate *delegate = weakSelf;
+                    if (![delegate isCurrentHydrationToken:token]) return;
+                    [delegate publishCachedUsers:cachedUsers keys:keys fromIndex:0 token:token started:DCPerfNow() active:0];
+                };
+                if (self.coldStartPriorityPending && ![DCServerCommunicator.sharedInstance isColdResumePending]) {
+                    self.pendingCachedUserPublication = publish;
+                    DCPerfLog(@"LaunchPerf", @"cached user publication waiting for startup priority release");
+                } else {
+                    publish();
+                }
             });
-            return;
         }
-
-        // Give UIKit a small head start even when the archive is tiny enough to
-        // decode before didFinishLaunching returns.  On old hardware the actual
-        // decode usually dominates this delay anyway.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            DCServerCommunicator *communicator = DCServerCommunicator.sharedInstance;
-            [communicator mergeCachedUsers:cachedUsers];
-            [communicator finishCachedUserHydration];
-            DBGLOG(@"[ColdStart] Hydrated %lu cached users after first paint",
-                   (unsigned long)cachedUsers.count);
-            [self relinkCachedPrivateChannelsAfterUserHydration];
-
-        });
     });
+}
+
+- (void)hydrateCachedGuildIcons:(NSArray *)guilds fromIndex:(NSUInteger)index token:(NSString *)token {
+    DCServerCommunicator *communicator = DCServerCommunicator.sharedInstance;
+    if (![self.coldStartHydrationToken isEqualToString:token] ||
+        ![communicator.token isEqualToString:token]) return;
+    if ([UIApplication sharedApplication].applicationState == UIApplicationStateBackground) {
+        self.coldStartIconGuilds = [guilds subarrayWithRange:NSMakeRange(index, guilds.count - index)];
+        return;
+    }
+    if ([communicator isReadyReconciliationInProgress]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            [self hydrateCachedGuildIcons:guilds fromIndex:index token:token];
+        });
+        return;
+    }
+    NSUInteger end = MIN(index + 6, guilds.count);
+    NSArray *defaults = [DCUser defaultAvatars];
+    for (NSUInteger i = index; i < end; i++) {
+        DCGuild *guild = [guilds objectAtIndex:i];
+        if (!guild.iconID.length || !guild.iconURL.length ||
+            ![communicator.guilds containsObject:guild]) continue;
+        // A real icon may already have arrived through live reconciliation.
+        NSUInteger selector = (NSUInteger)(([guild.snowflake longLongValue] >> 22) % 6);
+        if (guild.icon && selector < defaults.count && guild.icon != [defaults objectAtIndex:selector]) continue;
+        [communicator loadGuildIconHash:guild.iconID forGuild:guild];
+    }
+    if (end < guilds.count) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self hydrateCachedGuildIcons:guilds fromIndex:end token:token];
+        });
+    }
+}
+
+- (void)registerDeferredRemoteNotifications {
+    UIApplication *application = [UIApplication sharedApplication];
+    if (!self.remoteNotificationRegistrationPending || application.applicationState != UIApplicationStateActive) return;
+    self.remoteNotificationRegistrationPending = NO;
+    CFTimeInterval started = DCPerfNow();
+    [application registerForRemoteNotificationTypes:UIRemoteNotificationTypeBadge |
+        UIRemoteNotificationTypeSound | UIRemoteNotificationTypeAlert];
+    DCPerfLog(@"LaunchPerf", @"deferred remote notification registration %.3fs", DCPerfNow() - started);
+}
+
+- (void)scheduleChatParserPrewarm {
+    if (self.coldStartPriorityPending) {
+        self.chatParserPrewarmPending = YES;
+        DCPerfLog(@"LaunchPerf", @"chat parser prewarm waiting for startup priority release");
+        return;
+    }
+    self.chatParserPrewarmPending = NO;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+        CFTimeInterval started = DCPerfNow();
+        DCPerfLog(@"ChatPerf", @"Markdown/Emojize prewarm begin");
+        [[DCMarkdownParser sharedParser] prewarmReusableMatchers];
+        [NSString prewarmEmojizeLookup];
+        DCPerfLog(@"ChatPerf", @"Markdown/Emojize prewarm %.3fs", DCPerfNow() - started);
+    });
+}
+
+- (void)releaseColdStartPriorityWithReason:(NSString *)reason {
+    if (!self.coldStartPriorityPending) return;
+    self.coldStartPriorityPending = NO;
+    DCPerfLog(@"LaunchPerf", @"startup priority released (%@)", reason);
+    void (^publish)(void) = self.pendingCachedUserPublication;
+    self.pendingCachedUserPublication = nil;
+    if (publish) publish();
+    [self startDeferredColdStartHydration];
+    if (self.chatParserPrewarmPending) [self scheduleChatParserPrewarm];
+}
+
+- (void)handleStartupReady:(NSNotification *)notification {
+    if (notification.object != DCServerCommunicator.sharedInstance ||
+        !DCServerCommunicator.sharedInstance.didAuthenticate) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (DCServerCommunicator.sharedInstance.didAuthenticate &&
+            [self isCurrentHydrationToken:self.coldStartHydrationToken])
+            [self releaseColdStartPriorityWithReason:@"READY"];
+    });
+}
+
+- (void)startDeferredColdStartHydration {
+    NSString *token = self.coldStartHydrationToken;
+    BOOL validToken = [self isCurrentHydrationToken:token];
+    if (!validToken) {
+        self.coldStartHydrationPending = NO;
+        self.coldStartIconGuilds = nil;
+        self.coldStartHydrationToken = nil;
+        self.coldStartPriorityPending = NO;
+        self.pendingCachedUserPublication = nil;
+    }
+    if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
+    if (self.coldStartHydrationPending) {
+        self.coldStartHydrationPending = NO;
+        DCPerfLog(@"LaunchPerf", @"deferred cached user hydration started");
+        [self hydrateCachedUsersAfterFirstPaint];
+    }
+    if (self.coldStartPriorityPending) {
+        if (DCServerCommunicator.sharedInstance.didAuthenticate) {
+            [self releaseColdStartPriorityWithReason:@"READY"];
+        } else if (!self.coldStartPriorityTimerScheduled) {
+            self.coldStartPriorityTimerScheduled = YES;
+            DCPerfLog(@"LaunchPerf", @"startup priority waiting for READY (3s fallback)");
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                if ([self isCurrentHydrationToken:token])
+                    [self releaseColdStartPriorityWithReason:@"timeout"];
+            });
+        }
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self registerDeferredRemoteNotifications];
+    });
+    if (self.chatParserPrewarmPending) [self scheduleChatParserPrewarm];
+    if (!validToken) return;
+    NSArray *guilds = self.coldStartIconGuilds;
+    self.coldStartIconGuilds = nil;
+    if (guilds.count) {
+        DCPerfLog(@"LaunchPerf", @"deferred guild icon hydration started (%lu guilds)", (unsigned long)guilds.count);
+        [self hydrateCachedGuildIcons:guilds fromIndex:0 token:token];
+    }
 }
 
 - (BOOL)application:(UIApplication *)application
     didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+    DC_LAUNCH_SCOPE("delegate didFinishLaunching");
+    CFTimeInterval phaseStarted = DCPerfNow();
     DCSetConsoleLoggingEnabled([[NSUserDefaults standardUserDefaults] boolForKey:@"developerConsoleLogging"]);
     DCConfigureMediaAudioSession();
+
+    DC_LAUNCH_MARK(@"console/audio configuration %.3fs", DCPerfNow() - phaseStarted);
+    phaseStarted = DCPerfNow();
 
     // App version reporting
     NSString *version = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
@@ -439,6 +707,10 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
                                                object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(updateAppBadge)
+                                                 name:@"READY"
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleStartupReady:)
                                                  name:@"READY"
                                                object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
@@ -460,6 +732,35 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
 
     if (self.experimental && self.hackyMode) {
         [[NSUserDefaults standardUserDefaults] setBool:NO forKey:@"hackyMode"];
+        self.hackyMode = NO;
+    }
+
+    DCServerCommunicator *communicator = DCServerCommunicator.sharedInstance;
+    DCCacheManager *cache = communicator.token.length ? [DCCacheManager sharedInstance] : nil;
+    UIViewController *experimentalRoot = nil;
+    __block NSArray *decodedGuilds = nil;
+    __block CFTimeInterval decodeElapsed = 0;
+    dispatch_group_t decodeGroup = NULL;
+    if (communicator.token.length && !self.hackyMode) {
+        [communicator ensureLoadedUsersRegistry];
+        DC_LAUNCH_MARK(@"early Gateway transport begin");
+        [communicator beginColdStartConnection];
+        DC_LAUNCH_MARK(@"early Gateway transport end");
+
+        // Keep single-core and lower-memory devices on the sequential path.
+        NSProcessInfo *process = [NSProcessInfo processInfo];
+        if (self.experimental && process.physicalMemory >= 768ULL * 1024ULL * 1024ULL &&
+            [process respondsToSelector:@selector(processorCount)] && process.processorCount > 1) {
+            decodeGroup = dispatch_group_create();
+            dispatch_group_async(decodeGroup, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                @autoreleasepool {
+                    CFTimeInterval started = DCPerfNow();
+                    decodedGuilds = [cache loadCachedGuilds];
+                    decodeElapsed = DCPerfNow() - started;
+                    DCPerfLog(@"LaunchPerf", @"parallel guild archive decoded (%.3fs)", decodeElapsed);
+                }
+            });
+        }
     }
 
     if (self.experimental || !self.hackyMode) {
@@ -468,9 +769,14 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
 
     if (self.experimental) {
         UIStoryboard *storyboard = [UIStoryboard storyboardWithName:@"Experimental" bundle:nil];
-        UIViewController *initialViewController = [storyboard instantiateInitialViewController];
-        self.window.rootViewController = initialViewController;
-        [self.window makeKeyAndVisible];
+        experimentalRoot = [storyboard instantiateInitialViewController];
+        if (communicator.token.length) {
+            // Resolve storyboard children without presenting the empty chat.
+            (void)experimentalRoot.view;
+        } else {
+            self.window.rootViewController = experimentalRoot;
+            [self.window makeKeyAndVisible];
+        }
     } else if (self.hackyMode) {
         UIStoryboard *storyboard = [UIStoryboard storyboardWithName:@"Throwback" bundle:nil];
         UIViewController *initialViewController = [storyboard instantiateInitialViewController];
@@ -480,6 +786,9 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
             setBackgroundImage:[UIImage imageNamed:@"OldTitlebarTexture"]
                  forBarMetrics:UIBarMetricsDefault];
     }
+
+    DC_LAUNCH_MARK(@"preferences, observers, root setup and font scheduling %.3fs", DCPerfNow() - phaseStarted);
+    phaseStarted = DCPerfNow();
 
     // Resource budgets scale with physical memory.
     DCResourceManager *resourceManager = [DCResourceManager sharedManager];
@@ -500,6 +809,9 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
         CFSTR("dis.cord.Discord.badgeReset"), NULL, NULL, true
     );
 
+    DC_LAUNCH_MARK(@"resource budgets, caches and badge reset %.3fs", DCPerfNow() - phaseStarted);
+    phaseStarted = DCPerfNow();
+    __block BOOL launchNotificationRestored = NO;
     if (launchOptions[UIApplicationLaunchOptionsRemoteNotificationKey]) {
         NSDictionary *notification = launchOptions[UIApplicationLaunchOptionsRemoteNotificationKey];
         NSDictionary *aps          = notification[@"aps"];
@@ -514,6 +826,7 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
                 dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                 dispatch_get_main_queue(),
                 ^{
+                    if (launchNotificationRestored) return;
                     [[NSNotificationCenter defaultCenter]
                         postNotificationName:@"NavigateToChannel"
                                       object:nil
@@ -523,8 +836,10 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
         }
     }
 
+    DC_LAUNCH_MARK(@"launch notification handling %.3fs", DCPerfNow() - phaseStarted);
+    DC_LAUNCH_MARK(@"communicator/token lookup begin");
     if (DCServerCommunicator.sharedInstance.token.length) {
-        DCCacheManager *cache = [DCCacheManager sharedInstance];
+        DC_LAUNCH_MARK(@"communicator/token lookup end (signed in)");
 
         // Keep first paint independent of the potentially large user archive.
         // Guild/channel records and message snapshots contain enough identity to
@@ -533,9 +848,24 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
         [DCServerCommunicator.sharedInstance ensureLoadedUsersRegistry];
 
         CFAbsoluteTime guildCacheStart = CFAbsoluteTimeGetCurrent();
-        NSArray *cachedGuilds = [cache loadCachedGuilds];
-        DBGLOG(@"[ColdStartPerf] Guild/channel cache restore: %.3fs",
-               CFAbsoluteTimeGetCurrent() - guildCacheStart);
+        DC_LAUNCH_MARK(@"guild archive begin");
+        NSArray *cachedGuilds = nil;
+        if (decodeGroup) {
+            CFTimeInterval waitStarted = DCPerfNow();
+            dispatch_group_wait(decodeGroup, DISPATCH_TIME_FOREVER);
+#if !OS_OBJECT_USE_OBJC
+            dispatch_release(decodeGroup);
+#endif
+            decodeGroup = NULL;
+            cachedGuilds = decodedGuilds;
+            decodedGuilds = nil;
+            DC_LAUNCH_MARK(@"parallel guild archive join %.3fs (decode %.3fs)", DCPerfNow() - waitStarted, decodeElapsed);
+        } else {
+            cachedGuilds = [cache loadCachedGuilds];
+            decodeElapsed = CFAbsoluteTimeGetCurrent() - guildCacheStart;
+        }
+        DC_LAUNCH_MARK(@"guild archive end (%.3fs blocking, %.3fs decode, %lu guilds)", CFAbsoluteTimeGetCurrent() - guildCacheStart, decodeElapsed, (unsigned long)cachedGuilds.count);
+        DBGLOG(@"[ColdStartPerf] Guild/channel cache restore: %.3fs", decodeElapsed);
         if (cachedGuilds.count) {
             CFAbsoluteTime setupStart = CFAbsoluteTimeGetCurrent();
             DCServerCommunicator.sharedInstance.guilds = [cachedGuilds mutableCopy];
@@ -545,6 +875,7 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
             DCServerCommunicator.sharedInstance.cachedDisplayLayout = nil;
             DCServerCommunicator.sharedInstance.guildsIsSorted = NO;
 
+            DC_LAUNCH_MARK(@"cached identity begin");
             DCUserInfo *cachedUserInfo = [[DCCacheManager sharedInstance] loadCachedUserInfo];
             if (cachedUserInfo) {
                 DCServerCommunicator.sharedInstance.currentUserInfo = cachedUserInfo;
@@ -581,6 +912,7 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
             }
 
             CFTimeInterval identityTime = CFAbsoluteTimeGetCurrent() - setupStart;
+            DC_LAUNCH_MARK(@"cached identity end (%.3fs); registry graph begin", identityTime);
             CFAbsoluteTime graphStart = CFAbsoluteTimeGetCurrent();
             CFTimeInterval iconTime = 0;
             CFTimeInterval privateIconTime = 0;
@@ -589,16 +921,11 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
             NSMutableDictionary *channels = [NSMutableDictionary dictionary];
             NSMutableDictionary *roles = [NSMutableDictionary dictionary];
             NSMutableDictionary *emojis = [NSMutableDictionary dictionary];
+            NSMutableDictionary *emojiGuilds = [NSMutableDictionary dictionary];
             NSArray *defaultGuildIcons = [DCUser defaultAvatars];
             for (DCGuild *guild in cachedGuilds) {
-                for (NSString *roleID in guild.roles) {
-                    id role = [guild.roles objectForKey:roleID];
-                    if (roleID && role) [roles setObject:role forKey:roleID];
-                }
-                for (NSString *emojiID in guild.emojis) {
-                    id emoji = [guild.emojis objectForKey:emojiID];
-                    if (emojiID && emoji) [emojis setObject:emoji forKey:emojiID];
-                }
+                for (NSString *roleID in guild.roles) roles[roleID] = guild;
+                for (NSString *emojiID in [guild deferredEmojiIDs]) [emojiGuilds setObject:guild forKey:emojiID];
                 BOOL isPrivateGuild = (guild.snowflake == nil &&
                     [guild.name isEqualToString:@"Direct Messages"]);
 
@@ -622,22 +949,9 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
                     restoredChannelCount++;
                     channel.parentGuild = guild;
 
-                    // lastMessageId, lastReadMessageId and mentionCount are already
-                    // persisted by DCChannel. channel.unread is derived UI state and
-                    // READY normally recomputes it; a successful cold RESUME has no
-                    // READY, so rebuild it now from the durable values. Do this only
-                    // after parentGuild is restored because checkIfRead propagates to
-                    // the guild.
-                    BOOL hasLastMessage =
-                        [channel.lastMessageId isKindOfClass:[NSString class]] &&
-                        channel.lastMessageId.length > 0;
-                    BOOL hasReadMessage =
-                        [channel.lastReadMessageId isKindOfClass:[NSString class]] &&
-                        channel.lastReadMessageId.length > 0;
-                    channel.unread = (channel.mentionCount > 0) ||
-                        (hasLastMessage &&
-                         (!hasReadMessage ||
-                          ![channel.lastMessageId isEqualToString:channel.lastReadMessageId]));
+                    // Rebuild channel flags from the cached read cursor and latest message.
+                    // Guild aggregates are recomputed after restoring their channel graph.
+                    [channel refreshUnreadState];
 
                     if (isPrivateGuild && channel.recipientIDs.count > 0) {
                         // User records are intentionally hydrated after first paint.
@@ -664,8 +978,11 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
                 [guild checkIfRead];
             }
             DCServerCommunicator.sharedInstance.channels = channels;
-            DCServerCommunicator.sharedInstance.loadedRoles = roles;
+            DCServerCommunicator.sharedInstance.loadedRoles = [NSMutableDictionary dictionary];
+            DCServerCommunicator.sharedInstance.cachedRoleGuilds = roles;
             DCServerCommunicator.sharedInstance.loadedEmojis = emojis;
+            DCServerCommunicator.sharedInstance.cachedEmojiGuilds = [emojiGuilds copy];
+            NSLog(@"[GuildCachePerf] deferred emoji objects %lu", (unsigned long)emojiGuilds.count);
             NSLog(@"[GuildCachePerf] setup identity %.3fs graph %.3fs (guildIcons %.3fs, dmIcons %.3fs/%lu), guilds %lu channels %lu roles %lu emojis %lu",
                   identityTime, CFAbsoluteTimeGetCurrent() - graphStart,
                   iconTime, privateIconTime, (unsigned long)privateIconCount,
@@ -673,16 +990,20 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
                   (unsigned long)restoredChannelCount, (unsigned long)roles.count,
                   (unsigned long)emojis.count);
 
+            DC_LAUNCH_MARK(@"registry graph end (%.3fs); navigation begin", CFAbsoluteTimeGetCurrent() - graphStart);
             CFAbsoluteTime navigationStart = CFAbsoluteTimeGetCurrent();
             // Restore main-menu server selection first. If a saved chat exists,
             // restoreCachedChatNavigationStackIfPossible intentionally overrides
             // this with that chat's parent guild immediately afterward.
-            [self restoreCachedMenuGuildSelectionIfPossible];
+            UIViewController *launchRoot = experimentalRoot ?: self.window.rootViewController;
+            [self restoreCachedMenuGuildSelectionIfPossibleForRoot:launchRoot];
 
             // Resolve and preload the saved chat before the storyboard's first
             // visible presentation. The chat's viewWillAppear then restores its
             // DCChannelWindow normally, so there is no menu frame or push animation.
-            [self restoreCachedChatNavigationStackIfPossible];
+            BOOL restoredChat = [self restoreCachedChatNavigationStackIfPossibleForRoot:launchRoot];
+            launchNotificationRestored = restoredChat;
+            DC_LAUNCH_MARK(@"navigation end (%.3fs)", CFAbsoluteTimeGetCurrent() - navigationStart);
             NSLog(@"[GuildCachePerf] navigation %.3fs, total post-decode %.3fs",
                   CFAbsoluteTimeGetCurrent() - navigationStart,
                   CFAbsoluteTimeGetCurrent() - setupStart);
@@ -701,9 +1022,16 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
                     loadGuildBannerHash:selectedGuild.bannerID forGuild:selectedGuild];
             }
 
-            [NSNotificationCenter.defaultCenter
-                postNotificationName:@"READY"
-                              object:DCServerCommunicator.sharedInstance];
+            DC_LAUNCH_MARK(@"cached READY notification begin");
+            if (experimentalRoot) {
+                // The first appearance reads the installed model directly.
+                [self updateAppBadge];
+            } else {
+                [NSNotificationCenter.defaultCenter
+                    postNotificationName:@"READY"
+                                  object:communicator];
+            }
+            DC_LAUNCH_MARK(@"cached READY notification end");
 
             // DM icon is synchronous — safe to set immediately
             DCGuild *dmGuild = DCServerCommunicator.sharedInstance.guilds.firstObject;
@@ -711,63 +1039,36 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
                 dmGuild.icon = [DCInterfaceStyle privateGuildIconImage];
             }
 
-            // Defer icon fetches until after handleReady's reloadData has run.
-            // Both this block and the reloadData from handleReady are queued on the
-            // main queue — this goes in second, so reloadData (and displayGuilds
-            // being built) is guaranteed to happen first.
-            dispatch_async(dispatch_get_main_queue(), ^{
-                for (DCGuild *guild in DCServerCommunicator.sharedInstance.guilds) {
-                    if (!guild.iconURL) continue;
-                    NSURL *url = [NSURL URLWithString:guild.iconURL];
-                    if (!url) continue;
-                    DCGuild *capturedGuild = guild;
-                    [[SDWebImageManager sharedManager]
-                        downloadImageWithURL:url
-                                     options:0
-                                    progress:nil
-                                   completed:^(UIImage *image, NSError *error, SDImageCacheType cacheType, BOOL finished, NSURL *imageURL) {
-                                       if (!image || !finished) return;
-                                       dispatch_async(dispatch_get_global_queue(
-                                           DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-                                           CGSize itemSize = CGSizeMake(40.0f, 40.0f);
-                                           UIGraphicsBeginImageContextWithOptions(
-                                               itemSize, NO, UIScreen.mainScreen.scale
-                                           );
-                                           [image drawInRect:CGRectMake(
-                                               0.0f, 0.0f, itemSize.width, itemSize.height
-                                           )];
-                                           UIImage *resized = UIGraphicsGetImageFromCurrentImageContext();
-                                           UIGraphicsEndImageContext();
-                                           UIImage *source = resized ?: image;
-
-                                           // Prewarm the source-associated composite here. The
-                                           // DCGuild setter on main will then hit this cache.
-                                           [DCContentManager processedGuildIcon:source];
-
-                                           dispatch_async(dispatch_get_main_queue(), ^{
-                                               capturedGuild.icon = source;
-                                               [NSNotificationCenter.defaultCenter
-                                                   postNotificationName:@"RELOAD GUILD"
-                                                                 object:capturedGuild];
-                                           });
-                                       });
-                                   }];
-                }
-            });
+            NSMutableArray *iconGuilds = [NSMutableArray arrayWithCapacity:cachedGuilds.count];
+            if (selectedGuild.iconURL.length) [iconGuilds addObject:selectedGuild];
+            for (DCGuild *guild in cachedGuilds) {
+                if (guild != selectedGuild && guild.iconURL.length) [iconGuilds addObject:guild];
+            }
+            self.coldStartIconGuilds = iconGuilds;
+            self.coldStartPriorityPending = !self.hackyMode && cachedGuilds.count > 0;
         }
 
-        [self hydrateCachedUsersAfterFirstPaint];
+        if (experimentalRoot) {
+            DC_LAUNCH_MARK(@"experimental root presentation begin");
+            self.window.rootViewController = experimentalRoot;
+            [self.window makeKeyAndVisible];
+            DC_LAUNCH_MARK(@"experimental root presentation end");
+        }
 
-        // Display cached content immediately, then IDENTIFY for an authoritative
-        // READY/read_state. A cold RESUME has no read_state snapshot and can
-        // leave cached channels unable to acknowledge messages.
-        [DCServerCommunicator.sharedInstance startCommunicator];
+        self.coldStartHydrationToken = [communicator.token copy];
+        self.coldStartHydrationPending = !self.hackyMode;
+        if (self.hackyMode) {
+            [self hydrateCachedUsersAfterFirstPaint];
+            DC_LAUNCH_MARK(@"startCommunicator begin");
+            [communicator startCommunicator];
+            DC_LAUNCH_MARK(@"startCommunicator end");
+        } else {
+            [communicator finishColdStartConnection];
+        }
     }
     
-    [[UIApplication sharedApplication] registerForRemoteNotificationTypes:
-     UIRemoteNotificationTypeBadge |
-     UIRemoteNotificationTypeSound |
-     UIRemoteNotificationTypeAlert];
+    self.remoteNotificationRegistrationPending = YES;
+    DC_LAUNCH_MARK(@"remote notification registration deferred; delegate returning");
 
     return YES;
 }
@@ -869,6 +1170,11 @@ didFailToRegisterForRemoteNotificationsWithError:(NSError *)error {
 }
 
 - (void)handleLogOut {
+    self.coldStartPriorityPending = NO;
+    self.pendingCachedUserPublication = nil;
+    self.coldStartHydrationPending = NO;
+    self.coldStartHydrationToken = nil;
+    self.coldStartIconGuilds = nil;
     self.badgeMentionsByChannel = nil;
     self.totalBadgeMentions = 0;
     [UIApplication sharedApplication].applicationIconBadgeNumber = 0;
@@ -893,6 +1199,9 @@ didFailToRegisterForRemoteNotificationsWithError:(NSError *)error {
 }
 
 - (void)applicationWillResignActive:(UIApplication *)application {
+#if defined(DEBUG) && defined(__arm__) && !defined(__arm64__)
+    OSAtomicAnd32Barrier(0, (volatile uint32_t *)&DCRuntimeWatchActive);
+#endif
     [[NSUserDefaults standardUserDefaults] synchronize];
 }
 
@@ -939,6 +1248,8 @@ didFailToRegisterForRemoteNotificationsWithError:(NSError *)error {
 
 
 - (void)applicationWillEnterForeground:(UIApplication *)application {
+    CFTimeInterval foregroundStarted = DCPerfNow();
+    DCPerfLog(@"RecoveryPerf", @"delegate willEnterForeground begin");
     [[NSUserDefaults standardUserDefaults] synchronize];
 
     DCResourceManager *resourceManager = [DCResourceManager sharedManager];
@@ -948,12 +1259,44 @@ didFailToRegisterForRemoteNotificationsWithError:(NSError *)error {
     imageCache.shouldCacheImagesInMemory = YES;
     [[DCChatMediaManager sharedManager] enterForeground];
     [resourceManager logResourceProfileWithReason:@"entering foreground"];
+    DCPerfLog(@"RecoveryPerf", @"delegate willEnterForeground end (%.3fs)", DCPerfNow() - foregroundStarted);
 }
 
 
 - (void)applicationDidBecomeActive:(UIApplication *)application {
+#if defined(DEBUG) && defined(__arm__) && !defined(__arm64__)
+    DCRuntimeWatchStart();
+    OSAtomicOr32Barrier(1, (volatile uint32_t *)&DCRuntimeWatchActive);
+#endif
+    DC_LAUNCH_SCOPE("delegate didBecomeActive");
+    CFTimeInterval activeStarted = DCPerfNow();
+    DCPerfLog(@"RecoveryPerf", @"delegate didBecomeActive begin");
     [[NSUserDefaults standardUserDefaults] synchronize];
     DCConfigureMediaAudioSession();
+    DCPerfLog(@"RecoveryPerf", @"delegate didBecomeActive end (%.3fs)", DCPerfNow() - activeStarted);
+    if (DCLaunchPerfIsActive()) {
+        CFRunLoopObserverRef observer = CFRunLoopObserverCreateWithHandler(
+            kCFAllocatorDefault, kCFRunLoopBeforeWaiting, false, 0,
+            ^(CFRunLoopObserverRef observer, CFRunLoopActivity activity) {
+                DCLaunchPerfFinish();
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self startDeferredColdStartHydration];
+                });
+            });
+        if (observer) {
+            CFRunLoopAddObserver(CFRunLoopGetMain(), observer, kCFRunLoopCommonModes);
+            CFRelease(observer);
+        } else {
+            DCLaunchPerfFinish();
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self startDeferredColdStartHydration];
+            });
+        }
+    } else if (self.remoteNotificationRegistrationPending || self.coldStartHydrationPending || self.coldStartIconGuilds.count) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self startDeferredColdStartHydration];
+        });
+    }
 }
 
 

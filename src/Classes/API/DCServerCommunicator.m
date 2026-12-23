@@ -1,3 +1,4 @@
+#import "DCEmojiStore.h"
 //
 //  DCServerCommunicator.m
 //  Discord Classic
@@ -102,8 +103,10 @@ typedef NS_OPTIONS(NSUInteger, DCReadyChannelCommitFields) {
 @property (strong, nonatomic) NSString *iconID;
 @property (assign, nonatomic) DCChannelType type;
 @property (assign, nonatomic) NSInteger position;
+@property (assign, nonatomic) NSInteger parentPosition;
 @property (assign, nonatomic) BOOL writeable;
 @property (assign, nonatomic) BOOL readable;
+@property (strong, nonatomic) NSData *packedOverwrites;
 @property (assign, nonatomic) NSUInteger overwriteCount;
 @property (assign, nonatomic) DCReadyChannelCommitFields fields;
 @end
@@ -150,6 +153,12 @@ typedef struct {
     CFTimeInterval channelMembership;
     NSUInteger rolesProcessed;
     NSUInteger emojisProcessed;
+    NSUInteger unchangedRoles;
+    NSUInteger unchangedEmojis;
+    NSUInteger rebuiltRoles;
+    NSUInteger rebuiltEmojis;
+    NSUInteger unchangedRoleMaps;
+    NSUInteger unchangedEmojiMaps;
     NSUInteger membersProcessed;
     NSUInteger channelsProcessed;
     NSUInteger channelsWithoutOverwrites;
@@ -159,6 +168,9 @@ typedef struct {
     NSUInteger unchangedChannelParents;
     NSUInteger unchangedChannelRegistrations;
     NSUInteger unchangedGuildPublishRegistrations;
+    NSUInteger skippedGuildPublishPasses;
+    NSUInteger unchangedChannelOrders;
+    NSUInteger preparedChannelOrders;
 } DCReadyGuildReconcilePerf;
 
 @interface DCServerCommunicator ()
@@ -166,6 +178,42 @@ typedef struct {
 @property (nonatomic, assign) NSUInteger readyCommitGeneration;
 @property (atomic, copy) NSDictionary *readyRelationshipNicknames;
 @property (nonatomic, assign) BOOL cachedUserHydrationComplete;
+@property (nonatomic, assign) BOOL readyCommitInProgress;
+@property (nonatomic, strong) NSMutableDictionary *pendingPrivateChannelLookups;
+@property (nonatomic, assign) NSUInteger foregroundProbeGeneration;
+@property (nonatomic, strong) WSWebSocket *foregroundProbeSocket;
+@property (nonatomic, assign) CFTimeInterval foregroundProbeStarted;
+@property (nonatomic, assign) BOOL foregroundFastReconnect;
+@property (atomic, assign) CFTimeInterval nextIdentifyTime;
+@property (nonatomic, assign) CFTimeInterval nextReconnectNotBefore;
+@property (nonatomic, assign) BOOL gatewayDispatchesAllowed;
+// Cold startup owns the cached baseline until the main-thread publication ends.
+@property (nonatomic, assign) BOOL coldStartCachePending;
+@property (nonatomic, strong) NSDictionary *coldResumeCheckpoint;
+@property (nonatomic, strong) NSConditionLock *coldStartModelBarrier;
+@property (atomic, assign) BOOL coldStartUserHydrationPending;
+@property (nonatomic, strong) NSDictionary *coldStartHello;
+@property (nonatomic, weak) WSWebSocket *coldStartHelloSocket;
+// Accessed only on gatewayEventQueue.
+@property (nonatomic, assign) BOOL durableSaveInFlight;
+@property (nonatomic, assign) BOOL durableSavePending;
+@property (nonatomic, assign) NSUInteger pendingDurableSaveGeneration;
+@property (nonatomic, copy) NSString *pendingDurableSaveSession;
+@property (nonatomic, strong) NSMutableArray *pendingDurableSaveCompletions;
+- (void)captureDurableGatewayStateForSession:(NSString *)session
+                                   generation:(NSUInteger)generation
+                                   completion:(void (^)(BOOL success))completion;
+- (void)cancelForegroundProbe;
+- (void)finishForegroundProbeForSocket:(WSWebSocket *)socket;
+- (void)clearGatewaySession;
+- (void)completeColdResumeValidation;
+- (void)reconnectForSocket:(WSWebSocket *)socket immediate:(BOOL)immediate minimumDelay:(NSTimeInterval)minimumDelay;
+- (void)restartHeartbeatTimerAfterProbe;
+- (BOOL)isCurrentGatewaySocket:(WSWebSocket *)socket;
+- (BOOL)acceptGatewayDispatch:(NSDictionary *)response socket:(WSWebSocket *)socket;
+- (void)stopHeartbeatTimer;
+- (void)retireGatewaySocket;
+- (void)handleChannelCreateWithData:(NSDictionary *)d;
 @end
 
 @interface DCServerCommunicator (ReadyReconcilePrivate)
@@ -175,8 +223,10 @@ typedef struct {
           preparedChannelCommits:(NSDictionary *)preparedChannelCommits
               preparedChannelOrder:(NSArray *)preparedChannelOrder
                  preparedRoles:(NSMutableDictionary *)preparedRoles
-                preparedEmojis:(NSMutableDictionary *)preparedEmojis
+                preparedEmojis:(DCEmojiStore *)preparedEmojis
                             perf:(DCReadyGuildReconcilePerf *)perf;
+- (void)applyChannelLatestMessageID:(NSString *)messageID toChannel:(DCChannel *)channel;
+
 - (void)mergeChannel:(DCChannel *)channel
              fromData:(NSDictionary *)d
                 guild:(DCGuild *)guild
@@ -185,9 +235,12 @@ typedef struct {
                  perf:(DCReadyGuildReconcilePerf *)perf;
 - (DCReadyUserCommit *)readyUserCommitFromJSON:(NSDictionary *)jsonUser;
 - (DCUser *)applyReadyUserCommit:(DCReadyUserCommit *)commit;
-- (NSDictionary *)prepareReadyCommitHints:(NSDictionary *)d;
+- (NSDictionary *)prepareReadyCommitHints:(NSDictionary *)d cachedOverwrites:(NSDictionary *)cachedOverwrites;
+- (NSDictionary *)publishEarlyReadyActivity:(NSDictionary *)d;
+- (void)applyReadyReadState:(NSDictionary *)readstate toChannel:(DCChannel *)channel;
 - (void)handleReadyWithData:(NSDictionary *)d
               preparedHints:(NSDictionary *)preparedHints
+              earlyActivity:(NSDictionary *)earlyActivity
                  completion:(void (^)(CFTimeInterval activeMainTime))completion;
 - (void)refreshChannelAccessForGuild:(DCGuild *)guild;
 - (void)reconcileReadyGuilds:(NSArray *)guildJsons
@@ -204,6 +257,7 @@ NSTimer *heartbeatTimer = nil;
 // state mutation on one serial queue so a durable sequence can never outrun an
 // earlier event that is still being applied on another worker thread.
 static dispatch_queue_t gatewayEventQueue = NULL;
+static pthread_mutex_t DCGatewayCursorLock = PTHREAD_MUTEX_INITIALIZER;
 
 // Bulk READY reconciliation uses local snapshots and publishes them once complete.
 static NSThread *readyBulkCacheThread = nil;
@@ -220,26 +274,48 @@ static NSMutableDictionary *readyBulkEmojis = nil;
  * (NSURLComponents is unavailable on the deployment target).
  */
 
+static BOOL DCEqualMetadataValues(id left, id right) {
+    return left == right || [left isEqual:right];
+}
+
+static BOOL DCReadyRoleMatchesJSON(DCRole *role, NSDictionary *data) {
+    if (!role) return NO;
+    id colors = [data objectForKey:@"colors"];
+    id color = [colors isKindOfClass:[NSDictionary class]] ? [colors objectForKey:@"primary_color"] : nil;
+    if (![color respondsToSelector:@selector(integerValue)]) color = [data objectForKey:@"color"];
+    NSInteger primaryColor = [color respondsToSelector:@selector(integerValue)] ? [color integerValue] : 0;
+    return DCEqualMetadataValues(role.snowflake, [data objectForKey:@"id"]) &&
+        DCEqualMetadataValues(role.name, [data objectForKey:@"name"]) &&
+        role.color == primaryColor &&
+        role.hoist == [[data objectForKey:@"hoist"] boolValue] &&
+        DCEqualMetadataValues(role.iconID, [data objectForKey:@"icon"]) &&
+        DCEqualMetadataValues(role.unicodeEmoji, [data objectForKey:@"unicode_emoji"]) &&
+        role.position == [[data objectForKey:@"position"] intValue] &&
+        DCEqualMetadataValues(role.permissions, [data objectForKey:@"permissions"]) &&
+        role.managed == [[data objectForKey:@"managed"] boolValue] &&
+        role.mentionable == [[data objectForKey:@"mentionable"] boolValue] && role.flags == 0;
+}
+
 static BOOL DCChannelTypeAppearsInGuildList(DCChannelType type) {
     return type == DCChannelTypeGuildText
         || type == DCChannelTypeGuildAnnouncement
         || type == DCChannelTypeGuildCategory;
 }
 
-static uint64_t DCEffectiveChannelPermissions(NSArray *rawOverwrites,
-                                               NSString *guildID,
-                                               NSString *ownerID,
-                                               NSString *userID,
-                                               NSSet *userRoleSet,
-                                               NSDictionary *guildRoles) {
+static uint64_t DCBaseGuildPermissions(NSString *ownerID,
+                                       NSString *userID,
+                                       NSSet *userRoleSet,
+                                       NSDictionary *guildRoles,
+                                       BOOL rawRoleData) {
     if (userID.length && [ownerID isEqualToString:userID]) return UINT64_MAX;
 
     uint64_t effective = 0;
     BOOL resolvedBasePermissions = NO;
     for (NSString *roleID in userRoleSet) {
-        DCRole *role = [guildRoles objectForKey:roleID];
-        if (!role || ![role.permissions respondsToSelector:@selector(longLongValue)]) continue;
-        effective |= (uint64_t)[role.permissions longLongValue];
+        id role = [guildRoles objectForKey:roleID];
+        id permissions = rawRoleData ? [role objectForKey:@"permissions"] : [(DCRole *)role permissions];
+        if (![permissions respondsToSelector:@selector(longLongValue)]) continue;
+        effective |= (uint64_t)[permissions longLongValue];
         resolvedBasePermissions = YES;
     }
 
@@ -247,30 +323,41 @@ static uint64_t DCEffectiveChannelPermissions(NSArray *rawOverwrites,
     if (!resolvedBasePermissions) {
         effective = DCPermissionViewChannel | DCPermissionSendMessages;
     }
+    return effective;
+}
+
+static uint64_t DCApplyChannelOverwrites(uint64_t effective,
+                                         NSArray *rawOverwrites,
+                                         NSString *guildID,
+                                         NSString *userID,
+                                         NSSet *userRoleSet) {
+    if (effective == UINT64_MAX || ![rawOverwrites isKindOfClass:[NSArray class]] || !rawOverwrites.count)
+        return effective;
 
     uint64_t everyoneDeny = 0, everyoneAllow = 0;
     uint64_t roleDeny = 0, roleAllow = 0;
     uint64_t memberDeny = 0, memberAllow = 0;
-    if ([rawOverwrites isKindOfClass:[NSArray class]]) {
-        for (NSDictionary *permission in rawOverwrites) {
-            if (![permission isKindOfClass:[NSDictionary class]]) continue;
-            NSString *identifier = [permission objectForKey:@"id"];
-            if (![identifier isKindOfClass:[NSString class]]) continue;
-            uint64_t deny = (uint64_t)[[permission objectForKey:@"deny"] longLongValue];
-            uint64_t allow = (uint64_t)[[permission objectForKey:@"allow"] longLongValue];
-            NSInteger type = [[permission objectForKey:@"type"] integerValue];
-            if (type == 0) {
-                if ([identifier isEqualToString:guildID]) {
-                    everyoneDeny |= deny;
-                    everyoneAllow |= allow;
-                } else if ([userRoleSet containsObject:identifier]) {
-                    roleDeny |= deny;
-                    roleAllow |= allow;
-                }
-            } else if (type == 1 && [identifier isEqualToString:userID]) {
-                memberDeny |= deny;
-                memberAllow |= allow;
+    for (NSDictionary *permission in rawOverwrites) {
+        if (![permission isKindOfClass:[NSDictionary class]]) continue;
+        NSString *identifier = [permission objectForKey:@"id"];
+        if (![identifier isKindOfClass:[NSString class]]) continue;
+        NSInteger type = [[permission objectForKey:@"type"] integerValue];
+        uint64_t *denyMask = NULL, *allowMask = NULL;
+        if (type == 0) {
+            if ([identifier isEqualToString:guildID]) {
+                denyMask = &everyoneDeny;
+                allowMask = &everyoneAllow;
+            } else if ([userRoleSet containsObject:identifier]) {
+                denyMask = &roleDeny;
+                allowMask = &roleAllow;
             }
+        } else if (type == 1 && [identifier isEqualToString:userID]) {
+            denyMask = &memberDeny;
+            allowMask = &memberAllow;
+        }
+        if (denyMask) {
+            *denyMask |= (uint64_t)[[permission objectForKey:@"deny"] longLongValue];
+            *allowMask |= (uint64_t)[[permission objectForKey:@"allow"] longLongValue];
         }
     }
 
@@ -281,6 +368,16 @@ static uint64_t DCEffectiveChannelPermissions(NSArray *rawOverwrites,
     effective &= ~memberDeny;
     effective |= memberAllow;
     return effective;
+}
+
+static uint64_t DCEffectiveChannelPermissions(NSArray *rawOverwrites,
+                                               NSString *guildID,
+                                               NSString *ownerID,
+                                               NSString *userID,
+                                               NSSet *userRoleSet,
+                                               NSDictionary *guildRoles) {
+    return DCApplyChannelOverwrites(DCBaseGuildPermissions(ownerID, userID, userRoleSet, guildRoles, NO),
+                                    rawOverwrites, guildID, userID, userRoleSet);
 }
 
 static void DCEvaluateChannelAccess(NSArray *rawOverwrites,
@@ -1062,8 +1159,25 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     }
 }
 
+- (BOOL)isReadyReconciliationInProgress {
+    return self.readyCommitInProgress;
+}
+
 - (void)finishCachedUserHydration {
     self.cachedUserHydrationComplete = YES;
+    if (!self.coldStartUserHydrationPending) return;
+    self.coldStartUserHydrationPending = NO;
+    if (self.coldResumeCheckpoint) {
+        [self completeColdResumeValidation];
+    }
+    if (self.didAuthenticate) {
+        // Allow the caller to finish relinking cached private channels first.
+        NSString *session = [self.sessionId copy];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ([self.sessionId isEqualToString:session] && self.didAuthenticate)
+                [self persistDurableGatewayStateWithCompletion:nil];
+        });
+    }
 }
 
 - (void)updateDirectMessageNameForChannel:(DCChannel *)channel recipient:(DCUser *)recipient {
@@ -1082,6 +1196,8 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
 
     /* Merge cached users conservatively so live Gateway data wins. Release the
      * registry lock between records to keep readers responsive during hydration. */
+    CFTimeInterval started = DCPerfNow();
+    CFTimeInterval lockWait = 0;
     NSMutableArray *changedPlaceholders = [NSMutableArray array];
     [self ensureLoadedUsersRegistry];
 
@@ -1090,7 +1206,9 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
         if (![cached isKindOfClass:[DCUser class]] || !snowflake.length)
             continue;
 
+        CFTimeInterval waiting = DCPerfNow();
         pthread_rwlock_wrlock(&DCUserRegistryLock);
+        lockWait += DCPerfNow() - waiting;
         BOOL bulkActive = readyBulkCacheThread == [NSThread currentThread] && readyBulkUsers;
         DCUser *existing = bulkActive ? [readyBulkUsers objectForKey:snowflake] : nil;
         if (!existing) existing = [self.loadedUsers objectForKey:snowflake];
@@ -1224,8 +1342,12 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
         if (changed) [changedPlaceholders addObject:existing];
     }
 
+    CFTimeInterval elapsed = DCPerfNow() - started;
+    if (elapsed >= 0.012 || lockWait >= 0.004)
+        DCPerfLog(@"HydrationPerf", @"user merge %lu records %.3fs lock wait %.3fs changed %lu", (unsigned long)cachedUsers.count, elapsed, lockWait, (unsigned long)changedPlaceholders.count);
     if (changedPlaceholders.count) {
         dispatch_async(dispatch_get_main_queue(), ^{
+            CFTimeInterval notificationStarted = DCPerfNow();
             for (DCUser *user in changedPlaceholders) {
                 [NSNotificationCenter.defaultCenter
                     postNotificationName:@"RELOAD USER DATA"
@@ -1234,6 +1356,9 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
                     postNotificationName:@"USER_PRESENCE_UPDATED"
                                   object:user];
             }
+            CFTimeInterval notificationElapsed = DCPerfNow() - notificationStarted;
+            if (notificationElapsed >= 0.012)
+                DCPerfLog(@"HydrationPerf", @"user notifications %lu %.3fs", (unsigned long)changedPlaceholders.count, notificationElapsed);
         });
     }
 }
@@ -1259,13 +1384,13 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
 - (DCRole *)roleForSnowflake:(NSString *)snowflake {
     if (!snowflake) return nil;
     if (readyBulkCacheThread == [NSThread currentThread] && readyBulkRoles) {
-        return [readyBulkRoles objectForKey:snowflake];
+        return [readyBulkRoles objectForKey:snowflake] ?: [((DCGuild *)[self.cachedRoleGuilds objectForKey:snowflake]).roles objectForKey:snowflake];
     }
     __block DCRole *role;
     dispatch_sync(self.accessQueue, ^{
         role = self.loadedRoles[snowflake];
     });
-    return role;
+    return role ?: [((DCGuild *)[self.cachedRoleGuilds objectForKey:snowflake]).roles objectForKey:snowflake];
 }
 
 - (void)setRole:(DCRole *)role forSnowflake:(NSString *)snowflake {
@@ -1279,16 +1404,82 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     });
 }
 
-- (DCEmoji *)emojiForSnowflake:(NSString *)snowflake {
-    if (!snowflake) return nil;
-    if (readyBulkCacheThread == [NSThread currentThread] && readyBulkEmojis) {
+- (DCEmoji *)registeredEmojiForSnowflake:(NSString *)snowflake {
+    if (readyBulkCacheThread == [NSThread currentThread] && readyBulkEmojis)
         return [readyBulkEmojis objectForKey:snowflake];
+    __block DCEmoji *emoji;
+    dispatch_sync(self.accessQueue, ^{ emoji = self.loadedEmojis[snowflake]; });
+    return emoji;
+}
+
+- (DCEmoji *)registerEmojiIfAbsent:(DCEmoji *)candidate {
+    if (!candidate.snowflake.length) return nil;
+    NSString *key = candidate.snowflake;
+    if (readyBulkCacheThread == [NSThread currentThread] && readyBulkEmojis) {
+        DCEmoji *existing = readyBulkEmojis[key];
+        if (existing) return existing;
+        readyBulkEmojis[key] = candidate;
+        return candidate;
     }
     __block DCEmoji *emoji;
-    dispatch_sync(self.accessQueue, ^{
-        emoji = self.loadedEmojis[snowflake];
+    dispatch_barrier_sync(self.accessQueue, ^{
+        if (!self.loadedEmojis) self.loadedEmojis = [NSMutableDictionary dictionary];
+        emoji = self.loadedEmojis[key];
+        if (!emoji) {
+            emoji = candidate;
+            self.loadedEmojis[key] = emoji;
+        }
     });
     return emoji;
+}
+
+- (DCEmoji *)emojiForSnowflake:(NSString *)snowflake {
+    if (!snowflake.length) return nil;
+    DCEmoji *emoji = [self registeredEmojiForSnowflake:snowflake];
+    if (emoji) return emoji;
+    DCGuild *guild = [self.cachedEmojiGuilds objectForKey:snowflake];
+    return [self registerEmojiIfAbsent:[guild.emojiStore emojiForID:snowflake]];
+}
+
+- (DCEmoji *)emojiForSnowflake:(NSString *)snowflake name:(NSString *)name animated:(BOOL)animated {
+    if (!snowflake.length) return nil;
+    DCEmoji *emoji = [self registeredEmojiForSnowflake:snowflake];
+    if (!emoji) {
+        DCEmoji *candidate = [DCEmoji new];
+        candidate.snowflake = snowflake;
+        candidate.name = name;
+        candidate.animated = animated;
+        emoji = [self registerEmojiIfAbsent:candidate];
+    }
+    return emoji;
+}
+
+- (DCEmoji *)cachedEmojiNamed:(NSString *)name {
+    NSSet *guilds = [NSSet setWithArray:[self.cachedEmojiGuilds allValues] ?: @[]];
+    for (DCGuild *guild in guilds) {
+        DCEmoji *emoji = [guild.emojiStore emojiNamed:name];
+        if (emoji) return emoji;
+    }
+    return nil;
+}
+
+- (void)discardCachedEmojiGuild:(DCGuild *)guild {
+    NSMutableDictionary *index = [self.cachedEmojiGuilds mutableCopy] ?: [NSMutableDictionary dictionary];
+    for (NSString *key in [index allKeysForObject:guild]) [index removeObjectForKey:key];
+    self.cachedEmojiGuilds = [index copy];
+}
+
+- (void)replaceEmojiStore:(DCEmojiStore *)store forGuild:(DCGuild *)guild {
+    NSArray *oldIDs = [[guild deferredEmojiIDs] arrayByAddingObjectsFromArray:store.emojiIDs ?: @[]];
+    [self discardCachedEmojiGuild:guild];
+    guild.emojiStore = store;
+    NSMutableDictionary *index = [self.cachedEmojiGuilds mutableCopy] ?: [NSMutableDictionary dictionary];
+    for (NSString *key in store.emojiIDs) [index setObject:guild forKey:key];
+    self.cachedEmojiGuilds = [index copy];
+    if (readyBulkCacheThread == [NSThread currentThread]) {
+        [readyBulkEmojis removeObjectsForKeys:oldIDs];
+    }
+    dispatch_barrier_async(self.accessQueue, ^{ [self.loadedEmojis removeObjectsForKeys:oldIDs]; });
 }
 
 - (void)setEmoji:(DCEmoji *)emoji forSnowflake:(NSString *)snowflake {
@@ -1425,7 +1616,7 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     return user;
 }
 
-- (NSDictionary *)prepareReadyCommitHints:(NSDictionary *)d {
+- (NSDictionary *)prepareReadyCommitHints:(NSDictionary *)d cachedOverwrites:(NSDictionary *)cachedOverwrites {
     NSArray *guildJsons = [d objectForKey:@"guilds"];
     NSArray *mergedMembers = [d objectForKey:@"merged_members"];
     NSString *currentUserID = [d valueForKeyPath:@"user.id"];
@@ -1541,6 +1732,11 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     NSUInteger preparedEmojis = 0;
     NSUInteger preparedChannels = 0;
     NSUInteger preparedOverwrites = 0;
+    NSUInteger reusedPackedOverwrites = 0, rebuiltPackedOverwrites = 0, fallbackOverwrites = 0;
+    NSUInteger preparedPermissionGuilds = 0;
+    NSUInteger preparedPermissionChannels = 0;
+    NSUInteger bypassedOverwriteChannels = 0;
+    NSUInteger skippedUnusableOrders = 0;
 
     // READY guild data used to be traversed three times here: once for
     // roles/emojis, once for channel/permission commits, then again to build
@@ -1560,10 +1756,9 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
                 [NSMutableDictionary dictionaryWithCapacity:rawRoles.count];
             for (NSDictionary *roleData in rawRoles) {
                 if (![roleData isKindOfClass:[NSDictionary class]]) continue;
-                DCRole *role = [DCTools convertJsonRole:roleData cache:NO];
                 NSString *roleID = [roleData objectForKey:@"id"];
-                if (role && [roleID isKindOfClass:[NSString class]]) {
-                    [roles setObject:role forKey:roleID];
+                if ([roleID isKindOfClass:[NSString class]] && roleID.length) {
+                    [roles setObject:roleData forKey:roleID];
                     preparedRoles++;
                 }
             }
@@ -1574,18 +1769,9 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
         partStarted = CFAbsoluteTimeGetCurrent();
         NSArray *rawEmojis = [guildData objectForKey:@"emojis"];
         if ([rawEmojis isKindOfClass:[NSArray class]]) {
-            NSMutableDictionary *emojis =
-                [NSMutableDictionary dictionaryWithCapacity:rawEmojis.count];
-            for (NSDictionary *emojiData in rawEmojis) {
-                if (![emojiData isKindOfClass:[NSDictionary class]]) continue;
-                DCEmoji *emoji = [DCTools convertJsonEmoji:emojiData cache:NO];
-                NSString *emojiID = [emojiData objectForKey:@"id"];
-                if (emoji && [emojiID isKindOfClass:[NSString class]]) {
-                    [emojis setObject:emoji forKey:emojiID];
-                    preparedEmojis++;
-                }
-            }
-            [emojisByGuildID setObject:emojis forKey:guildID];
+            DCEmojiStore *store = [DCEmojiStore storeWithJSON:rawEmojis];
+            if (store) [emojisByGuildID setObject:store forKey:guildID];
+            preparedEmojis += store.emojiIDs.count;
         }
         preparedEmojiTime += CFAbsoluteTimeGetCurrent() - partStarted;
 
@@ -1621,11 +1807,18 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
         NSUInteger rawThreadCount = [rawThreads isKindOfClass:[NSArray class]] ? rawThreads.count : 0;
         NSUInteger combinedCount = rawChannelCount + rawThreadCount;
 
+        BOOL canUsePreparedOrder = authoritativeChannels;
         NSMutableArray *categories = authoritativeChannels ? [NSMutableArray array] : nil;
         NSMutableArray *channels = authoritativeChannels ? [NSMutableArray array] : nil;
-        NSMutableDictionary *categoryPositions = authoritativeChannels ? [NSMutableDictionary dictionary] : nil;
         NSMutableDictionary *categoriesByID = authoritativeChannels ? [NSMutableDictionary dictionary] : nil;
         NSDictionary *guildRoles = [rolesByGuildID objectForKey:guildID];
+        CFAbsoluteTime basePermissionStarted = CFAbsoluteTimeGetCurrent();
+        BOOL hasBasePermissions = currentMemberRolesResolved && guildRoles.count > 0 &&
+            [ownerID isKindOfClass:[NSString class]];
+        uint64_t basePermissions = hasBasePermissions
+            ? DCBaseGuildPermissions(ownerID, currentUserID, roleSet, guildRoles, YES) : 0;
+        if (hasBasePermissions) preparedPermissionGuilds++;
+        permissionPrepareTime += CFAbsoluteTimeGetCurrent() - basePermissionStarted;
 
         for (NSUInteger combinedIndex = 0; combinedIndex < combinedCount; combinedIndex++) {
             BOOL isThread = combinedIndex >= rawChannelCount;
@@ -1679,96 +1872,90 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
                 ? overwrites.count : 0;
             preparedOverwrites += overwriteCount;
             commit.overwriteCount = overwriteCount;
-            BOOL canPreparePermissions =
-                currentMemberRolesResolved &&
-                [guildRoles isKindOfClass:[NSDictionary class]] &&
-                guildRoles.count > 0 &&
-                [ownerID isKindOfClass:[NSString class]] &&
-                [overwrites isKindOfClass:[NSArray class]];
-            if (canPreparePermissions) {
-                BOOL canView = YES;
-                BOOL canWrite = YES;
-                DCEvaluateChannelAccess(overwrites,
-                                        guildID,
-                                        ownerID,
-                                        currentUserID,
-                                        roleSet,
-                                        guildRoles,
-                                        &canView,
-                                        &canWrite);
+            if (overwriteCount) {
+                NSData *cached = [cachedOverwrites objectForKey:channelID];
+                commit.packedOverwrites = [DCChannel packedOverwritesForArray:overwrites reusingData:cached];
+                if (!commit.packedOverwrites) fallbackOverwrites++;
+                else if (commit.packedOverwrites == cached) reusedPackedOverwrites++;
+                else rebuiltPackedOverwrites++;
+            }
+            if (hasBasePermissions && [overwrites isKindOfClass:[NSArray class]]) {
+                uint64_t effective = DCApplyChannelOverwrites(basePermissions, overwrites,
+                                                              guildID, currentUserID, roleSet);
                 commit.fields |= DCReadyChannelCommitHasReadability |
                                  DCReadyChannelCommitHasWriteability;
-                commit.readable = canView;
-                commit.writeable = canWrite;
+                commit.readable = (effective & DCPermissionViewChannel) != 0;
+                commit.writeable = commit.readable && (effective & DCPermissionSendMessages) != 0;
+                preparedPermissionChannels++;
+                if (basePermissions == UINT64_MAX || overwriteCount == 0)
+                    bypassedOverwriteChannels++;
             }
             permissionPrepareTime += CFAbsoluteTimeGetCurrent() - permissionPartStarted;
             [channelCommitsByID setObject:commit forKey:channelID];
             preparedChannels++;
 
             if (!isThread && authoritativeChannels) {
-                NSInteger type = [[channelData objectForKey:@"type"] integerValue];
-                if (type == DCChannelTypeGuildCategory) {
-                    [categories addObject:channelData];
-                    [categoryPositions setObject:[NSNumber numberWithInteger:[[channelData objectForKey:@"position"] integerValue]]
-                                          forKey:channelID];
-                    [categoriesByID setObject:channelData forKey:channelID];
-                } else if (type == DCChannelTypeGuildText ||
-                           type == DCChannelTypeGuildAnnouncement) {
-                    [channels addObject:channelData];
+                if (commit.type == DCChannelTypeGuildCategory) {
+                    [categories addObject:commit];
+                    [categoriesByID setObject:commit forKey:channelID];
+                } else if (commit.type == DCChannelTypeGuildText ||
+                           commit.type == DCChannelTypeGuildAnnouncement) {
+                    [channels addObject:commit];
+                    if ((commit.fields & DCReadyChannelCommitHasReadability) && !commit.readable)
+                        canUsePreparedOrder = NO;
                 }
             }
         }
 
-        if (authoritativeChannels) {
+        // A known hidden channel prevents the full unfiltered order from matching
+        // the visible membership. Let the canonical visible-list sort handle it.
+        if (authoritativeChannels && !canUsePreparedOrder) skippedUnusableOrders++;
+        if (canUsePreparedOrder) {
             CFAbsoluteTime sortStarted = CFAbsoluteTimeGetCurrent();
-            [categories sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-                NSInteger positionA = [[a objectForKey:@"position"] integerValue];
-                NSInteger positionB = [[b objectForKey:@"position"] integerValue];
-                if (positionA < positionB) return NSOrderedAscending;
-                if (positionA > positionB) return NSOrderedDescending;
-                return [[a objectForKey:@"id"] compare:[b objectForKey:@"id"]];
-            }];
-
-            [channels sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-                NSString *parentA = [[a objectForKey:@"parent_id"] isKindOfClass:[NSString class]]
-                    ? [a objectForKey:@"parent_id"] : nil;
-                NSString *parentB = [[b objectForKey:@"parent_id"] isKindOfClass:[NSString class]]
-                    ? [b objectForKey:@"parent_id"] : nil;
-                BOOL hasParentA = parentA != nil;
-                BOOL hasParentB = parentB != nil;
+            // Resolve parent positions once instead of looking up JSON fields in each comparison.
+            for (DCReadyChannelCommit *channel in channels) {
+                DCReadyChannelCommit *parent = channel.parentID ? [categoriesByID objectForKey:channel.parentID] : nil;
+                channel.parentPosition = parent.position;
+            }
+            [channels sortUsingComparator:^NSComparisonResult(DCReadyChannelCommit *a, DCReadyChannelCommit *b) {
+                BOOL hasParentA = a.parentID != nil;
+                BOOL hasParentB = b.parentID != nil;
                 if (hasParentA != hasParentB)
                     return hasParentA ? NSOrderedDescending : NSOrderedAscending;
-                if (hasParentA && ![parentA isEqualToString:parentB]) {
-                    NSInteger parentPositionA = [[categoryPositions objectForKey:parentA] integerValue];
-                    NSInteger parentPositionB = [[categoryPositions objectForKey:parentB] integerValue];
-                    if (parentPositionA < parentPositionB) return NSOrderedAscending;
-                    if (parentPositionA > parentPositionB) return NSOrderedDescending;
+                if (hasParentA) {
+                    if (a.parentPosition < b.parentPosition) return NSOrderedAscending;
+                    if (a.parentPosition > b.parentPosition) return NSOrderedDescending;
                 }
-                NSInteger positionA = [[a objectForKey:@"position"] integerValue];
-                NSInteger positionB = [[b objectForKey:@"position"] integerValue];
-                if (positionA < positionB) return NSOrderedAscending;
-                if (positionA > positionB) return NSOrderedDescending;
-                return [[a objectForKey:@"id"] compare:[b objectForKey:@"id"]];
+                if (a.position < b.position) return NSOrderedAscending;
+                if (a.position > b.position) return NSOrderedDescending;
+                return [a.snowflake compare:b.snowflake];
             }];
 
             NSMutableSet *insertedCategoryIDs = [NSMutableSet setWithCapacity:categories.count];
             NSMutableArray *orderedIDs =
                 [NSMutableArray arrayWithCapacity:categories.count + channels.count];
-            for (NSDictionary *channelData in channels) {
-                NSString *parentID = [[channelData objectForKey:@"parent_id"] isKindOfClass:[NSString class]]
-                    ? [channelData objectForKey:@"parent_id"] : nil;
+            for (DCReadyChannelCommit *channel in channels) {
+                NSString *parentID = channel.parentID;
                 if (parentID && [categoriesByID objectForKey:parentID] &&
                     ![insertedCategoryIDs containsObject:parentID]) {
                     [orderedIDs addObject:parentID];
                     [insertedCategoryIDs addObject:parentID];
                 }
-                NSString *channelID = [channelData objectForKey:@"id"];
-                if (channelID) [orderedIDs addObject:channelID];
+                [orderedIDs addObject:channel.snowflake];
             }
-            for (NSDictionary *categoryData in categories) {
-                NSString *categoryID = [categoryData objectForKey:@"id"];
-                if (categoryID && ![insertedCategoryIDs containsObject:categoryID])
-                    [orderedIDs addObject:categoryID];
+            if (insertedCategoryIDs.count < categories.count) {
+                NSMutableArray *remainingCategories = [NSMutableArray array];
+                for (DCReadyChannelCommit *category in categories) {
+                    if (![insertedCategoryIDs containsObject:category.snowflake])
+                        [remainingCategories addObject:category];
+                }
+                [remainingCategories sortUsingComparator:^NSComparisonResult(DCReadyChannelCommit *a, DCReadyChannelCommit *b) {
+                    if (a.position < b.position) return NSOrderedAscending;
+                    if (a.position > b.position) return NSOrderedDescending;
+                    return [a.snowflake compare:b.snowflake];
+                }];
+                for (DCReadyChannelCommit *category in remainingCategories)
+                    [orderedIDs addObject:category.snowflake];
             }
             [orderByGuildID setObject:orderedIDs forKey:guildID];
             sortElapsed += CFAbsoluteTimeGetCurrent() - sortStarted;
@@ -1784,6 +1971,14 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
            channelPropertyPrepareTime, permissionPrepareTime, sortElapsed,
            (unsigned long)preparedChannels,
            (unsigned long)preparedOverwrites);
+    DBGLOG(@"[GatewayPerf] READY packed overwrites reused %lu, rebuilt %lu, fallback %lu",
+           (unsigned long)reusedPackedOverwrites, (unsigned long)rebuiltPackedOverwrites,
+           (unsigned long)fallbackOverwrites);
+    DBGLOG(@"[GatewayPerf] READY shared permissions %lu guild bases / %lu channels, %lu overwrite bypasses",
+           (unsigned long)preparedPermissionGuilds, (unsigned long)preparedPermissionChannels,
+           (unsigned long)bypassedOverwriteChannels);
+    DBGLOG(@"[GatewayPerf] READY order preparation %lu guilds, %lu unusable orders skipped",
+           (unsigned long)orderByGuildID.count, (unsigned long)skippedUnusableOrders);
 
     return [NSDictionary dictionaryWithObjectsAndKeys:
         userCommitsByID, @"user_commits",
@@ -1800,24 +1995,173 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
 
 #pragma mark - Discord Event Handlers
 
-- (void)handleReadyWithData:(NSDictionary *)d {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self handleReadyWithData:d preparedHints:nil completion:nil];
-    });
+- (void)applyReadyReadState:(NSDictionary *)readstate toChannel:(DCChannel *)channel {
+    id readID = [readstate objectForKey:@"last_message_id"];
+    id mentions = [readstate objectForKey:@"mention_count"];
+    channel.lastReadMessageId = [readID isKindOfClass:[NSString class]] ? readID : nil;
+    channel.mentionCount = [mentions respondsToSelector:@selector(integerValue)] ? [mentions integerValue] : 0;
+    [channel refreshUnreadState];
+}
+
+- (NSDictionary *)publishEarlyReadyActivity:(NSDictionary *)d {
+    NSAssert([NSThread isMainThread], @"READY activity must be committed on main");
+    CFTimeInterval started = DCPerfNow();
+    id accountID = [d valueForKeyPath:@"user.id"];
+    // Only update an established cache belonging to this account. First login
+    // and structural changes still use the complete READY reconciliation.
+    if (![accountID isKindOfClass:[NSString class]] ||
+        ![accountID isEqual:self.currentUserInfo.id] ||
+        !self.guilds.count || !self.channels.count || self.oldMode) {
+        DCPerfLog(@"ActivityPerf", @"READY early activity skipped (no matching cached account or legacy interface)");
+        return nil;
+    }
+
+    NSMutableSet *changedIDs = [NSMutableSet set];
+    NSMutableSet *affectedGuilds = [NSMutableSet set];
+    NSMutableSet *importedReadChannels = [NSMutableSet set];
+    NSMutableSet *newPrivateChannels = [NSMutableSet set];
+    DCGuild *privateGuild = [self privateGuild];
+    __block BOOL privateOrderChanged = NO;
+    __block NSUInteger latestChanges = 0;
+    NSUInteger readChanges = 0;
+    void (^recordChange)(DCChannel *) = ^(DCChannel *channel) {
+        if (channel.snowflake.length) [changedIDs addObject:channel.snowflake];
+        if (channel.parentGuild) [affectedGuilds addObject:channel.parentGuild];
+    };
+    void (^applyLatest)(NSDictionary *, DCChannel *) = ^(NSDictionary *payload, DCChannel *channel) {
+        if (!channel || ![payload objectForKey:@"last_message_id"]) return;
+        NSString *oldLatest = channel.lastMessageId;
+        BOOL oldUnread = channel.unread;
+        [self applyChannelLatestMessageID:[payload objectForKey:@"last_message_id"] toChannel:channel];
+        [channel refreshUnreadState];
+        BOOL latestChanged = DCCompareMessageIDs(oldLatest, channel.lastMessageId) != NSOrderedSame;
+        if (latestChanged) latestChanges++;
+        BOOL isPrivate = channel.parentGuild && channel.parentGuild == privateGuild;
+        if (latestChanged && isPrivate) privateOrderChanged = YES;
+        if (oldUnread != channel.unread || (latestChanged && isPrivate)) recordChange(channel);
+    };
+
+    NSArray *privateChannels = [d objectForKey:@"private_channels"];
+    NSMutableDictionary *readyUsersByID = nil;
+    if (privateGuild && [privateChannels isKindOfClass:[NSArray class]]) {
+        for (NSDictionary *payload in privateChannels) {
+            if (![payload isKindOfClass:[NSDictionary class]]) continue;
+            NSString *channelID = [payload objectForKey:@"id"];
+            if (![channelID isKindOfClass:[NSString class]] || !channelID.length) continue;
+            DCChannel *channel = [self.channels objectForKey:channelID];
+            if (channel) {
+                if (channel.parentGuild == privateGuild) applyLatest(payload, channel);
+                continue;
+            }
+            id rawType = [payload objectForKey:@"type"];
+            if (![rawType isKindOfClass:[NSNumber class]]) continue;
+            DCChannelType type = [rawType integerValue];
+            if (type != DCChannelTypeDM && type != DCChannelTypeGroupDM) continue;
+
+            // Deduplicated READY recipients may reference users that are not
+            // in the cache yet. Index identities only when a new DM needs them.
+            if (!readyUsersByID) {
+                readyUsersByID = [NSMutableDictionary dictionary];
+                id users = [d objectForKey:@"users"];
+                if ([users isKindOfClass:[NSArray class]]) {
+                    for (NSDictionary *user in users) {
+                        if (![user isKindOfClass:[NSDictionary class]]) continue;
+                        id userID = [user objectForKey:@"id"];
+                        if ([userID isKindOfClass:[NSString class]])
+                            [readyUsersByID setObject:user forKey:userID];
+                    }
+                }
+            }
+            id recipientIDs = [payload objectForKey:@"recipient_ids"];
+            if ([recipientIDs isKindOfClass:[NSArray class]]) {
+                for (id recipientID in recipientIDs) {
+                    if (![recipientID isKindOfClass:[NSString class]] || [self userForSnowflake:recipientID]) continue;
+                    DCReadyUserCommit *commit = [self readyUserCommitFromJSON:[readyUsersByID objectForKey:recipientID]];
+                    if (commit) [self applyReadyUserCommit:commit];
+                }
+            }
+            channel = [DCChannel new];
+            [self mergeChannel:channel fromData:payload guild:privateGuild
+                   userRoleSet:nil preparedCommit:nil perf:NULL];
+            // Do not expose an anonymous or incomplete private conversation.
+            // The full pass will resolve any remaining recipients.
+            if (!channel.name.length || (type == DCChannelTypeDM && channel.recipients.count != 1)) continue;
+            if (type == DCChannelTypeGroupDM && channel.recipientIDs.count != channel.recipients.count) continue;
+            [self.channels setObject:channel forKey:channelID];
+            @synchronized (privateGuild) {
+                if (!privateGuild.channels) privateGuild.channels = [NSMutableArray array];
+                [privateGuild.channels addObject:channel];
+            }
+            [channel refreshUnreadState];
+            recordChange(channel);
+            privateOrderChanged = YES;
+            [newPrivateChannels addObject:channel];
+        }
+    }
+
+    id guildPayloads = [d objectForKey:@"guilds"];
+    if ([guildPayloads isKindOfClass:[NSArray class]]) {
+        for (NSDictionary *guildPayload in guildPayloads) {
+            if (![guildPayload isKindOfClass:[NSDictionary class]]) continue;
+            NSString *guildID = [guildPayload objectForKey:@"id"];
+            if (![guildID isKindOfClass:[NSString class]] || !guildID.length) continue;
+            for (NSString *key in @[@"channels", @"threads"]) {
+                id payloads = [guildPayload objectForKey:key];
+                if (![payloads isKindOfClass:[NSArray class]]) continue;
+                for (NSDictionary *payload in payloads) {
+                    if (![payload isKindOfClass:[NSDictionary class]]) continue;
+                    id channelID = [payload objectForKey:@"id"];
+                    if (![channelID isKindOfClass:[NSString class]]) continue;
+                    DCChannel *channel = [self.channels objectForKey:channelID];
+                    if ([channel.parentGuild.snowflake isEqualToString:guildID]) applyLatest(payload, channel);
+                }
+            }
+        }
+    }
+
+    id readStates = [d objectForKey:@"read_state"];
+    if ([readStates isKindOfClass:[NSArray class]]) {
+        for (NSDictionary *readState in readStates) {
+            if (![readState isKindOfClass:[NSDictionary class]]) continue;
+            id channelID = [readState objectForKey:@"id"];
+            if (![channelID isKindOfClass:[NSString class]]) continue;
+            DCChannel *channel = [self.channels objectForKey:channelID];
+            if (!channel) continue;
+            NSString *oldReadID = channel.lastReadMessageId;
+            BOOL oldUnread = channel.unread;
+            NSInteger oldMentions = channel.mentionCount;
+            [self applyReadyReadState:readState toChannel:channel];
+            [importedReadChannels addObject:channel];
+            if (DCCompareMessageIDs(oldReadID, channel.lastReadMessageId) != NSOrderedSame ||
+                oldMentions != channel.mentionCount) readChanges++;
+            if (oldUnread != channel.unread || oldMentions != channel.mentionCount) recordChange(channel);
+        }
+    }
+
+    if (privateOrderChanged) [self resortChannelsForGuild:privateGuild];
+    for (DCGuild *guild in affectedGuilds) [guild checkIfRead];
+    DCPerfLog(@"ActivityPerf", @"READY early activity %.3fs latest=%lu read=%lu newDMs=%lu changedChannels=%lu guilds=%lu",
+              DCPerfNow() - started, (unsigned long)latestChanges, (unsigned long)readChanges,
+              (unsigned long)newPrivateChannels.count, (unsigned long)changedIDs.count, (unsigned long)affectedGuilds.count);
+    if (changedIDs.count) {
+        [NSNotificationCenter.defaultCenter postNotificationName:@"READY ACTIVITY" object:self
+                                                       userInfo:@{@"channelIds": [changedIDs allObjects]}];
+    }
+    return @{@"read_channels": importedReadChannels, @"new_private_channels": newPrivateChannels};
 }
 
 - (void)handleReadyWithData:(NSDictionary *)d
               preparedHints:(NSDictionary *)preparedHints
+              earlyActivity:(NSDictionary *)earlyActivity
                  completion:(void (^)(CFTimeInterval activeMainTime))completion {
     CFAbsoluteTime readyStarted = CFAbsoluteTimeGetCurrent();
     NSUInteger readyGeneration = ++self.readyCommitGeneration;
     CFAbsoluteTime readyEntityStarted = readyStarted;
-    self.didAuthenticate = true;
+    self.readyCommitInProgress = YES;
     self.readyReadStateAvailable = NO;
-    self.reconnectAttempts = 0;
-    DBGLOG(@"Did authenticate!");
     if (self.oldMode == NO) {
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (readyGeneration != self.readyCommitGeneration) return;
             [[DCConnectionPopup sharedPopup] showWithTitle:@"Getting Ready..."];
         });
     }
@@ -1956,7 +2300,8 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     // Existing channel objects survive so a visible menu/chat never has its
     // model swapped out underneath it after a failed RESUME.
     DCGuild *privateGuild = [self reconcilePrivateChannelsFromReady:
-        [d objectForKey:@"private_channels"]];
+        [d objectForKey:@"private_channels"]
+        earlyCreatedChannels:[earlyActivity objectForKey:@"new_private_channels"]];
     CFTimeInterval readyPrivateElapsed = CFAbsoluteTimeGetCurrent() - readyPrivateStarted;
 
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -2006,6 +2351,7 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
                     completion:^(NSMutableArray *guilds, CFTimeInterval guildMainTime) {
         if (!guilds || readyGeneration != self.readyCommitGeneration) {
             [self discardReadyBulkEntityCache];
+            DCPerfLog(@"RecoveryPerf", @"READY commit cancelled (connection replaced)");
             if (completion) completion(initialMainTime + guildMainTime);
             return;
         }
@@ -2066,27 +2412,29 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
         if (!self.guilds)
             self.guilds = [NSMutableArray array];
         [self.guilds setArray:guilds];
+        NSMutableDictionary *emojiIndex = [NSMutableDictionary dictionary];
+        for (DCGuild *guild in guilds) for (NSString *key in [guild deferredEmojiIDs]) [emojiIndex setObject:guild forKey:key];
+        self.cachedEmojiGuilds = [emojiIndex copy];
         // The ordering payload may have changed even though entity instances were
         // preserved. Rebuild only the lightweight display layout on demand.
         self.cachedDisplayLayout = nil;
         self.guildsIsSorted = NO;
         // READY read states provide the last-read message and mention count per channel.
         NSArray *readstatesArray = [d objectForKey:@"read_state"];
+        if (![readstatesArray isKindOfClass:[NSArray class]]) readstatesArray = nil;
+        NSSet *earlyReadChannels = [earlyActivity objectForKey:@"read_channels"];
         for (NSDictionary *readstate in readstatesArray) {
+            if (![readstate isKindOfClass:[NSDictionary class]]) continue;
             NSString *readstateChannelId = [readstate objectForKey:@"id"];
-            NSString *readstateMessageId = [readstate objectForKey:@"last_message_id"];
-            NSInteger mentionCount = [[readstate objectForKey:@"mention_count"] integerValue];
+            if (![readstateChannelId isKindOfClass:[NSString class]]) continue;
             DCChannel *channelOfReadstate = [self.channels objectForKey:readstateChannelId];
-            channelOfReadstate.lastReadMessageId = readstateMessageId;
-            channelOfReadstate.mentionCount = mentionCount;
-            if (channelOfReadstate) {
-                channelOfReadstate.unread =
-                    (channelOfReadstate.mentionCount > 0) ||
-                    (channelOfReadstate.lastMessageId &&
-                     channelOfReadstate.lastMessageId != (id)NSNull.null &&
-                     [channelOfReadstate.lastMessageId isKindOfClass:[NSString class]] &&
-                     ![channelOfReadstate.lastMessageId isEqualToString:channelOfReadstate.lastReadMessageId]);
-            }
+            if (!channelOfReadstate) continue;
+            // The same canonical object already imported this snapshot's cursor.
+            // Keep any explicit read acknowledgment made during preparation.
+            if ([earlyReadChannels containsObject:channelOfReadstate])
+                [channelOfReadstate refreshUnreadState];
+            else
+                [self applyReadyReadState:readstate toChannel:channelOfReadstate];
         }
         // Wire up channel mute state from userChannelSettings
         for (DCGuild *guild in self.guilds) {
@@ -2136,6 +2484,13 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
         // Persist the freshly established baseline and, only after those writes
         // complete, publish a sequence/session cursor that a future process may
         // safely use for RESUME.
+        self.readyCommitInProgress = NO;
+        self.didAuthenticate = YES;
+        self.hasImportedReadStateThisProcess = YES;
+        self.readyReadStateAvailable = YES;
+        self.reconnectAttempts = 0;
+        self.foregroundFastReconnect = NO;
+        DBGLOG(@"Did authenticate!");
         [self persistDurableGatewayStateWithCompletion:nil];
 
         CFTimeInterval finalMainTime = CFAbsoluteTimeGetCurrent() - guildReconcileFinished;
@@ -2145,8 +2500,6 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
                initialMainTime, guildMainTime, finalMainTime);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (readyGeneration != self.readyCommitGeneration) return;
-            self.hasImportedReadStateThisProcess = YES;
-            self.readyReadStateAvailable = YES;
             [NSNotificationCenter.defaultCenter postNotificationName:@"READY" object:self];
             [self.alertView dismissWithClickedButtonIndex:0 animated:YES];
             [[DCConnectionPopup sharedPopup] dismiss];
@@ -2192,78 +2545,185 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     }
 }
 
-- (void)handleMessageCreateWithData:(NSDictionary *)d {
-    @autoreleasepool {
-        NSString *channelIdOfMessage = [d objectForKey:@"channel_id"];
-        NSString *messageId          = [d objectForKey:@"id"];
-        // Check if a channel is currently being viewed
-        // and if so, if that channel is the same the message was sent in
-        if (self.selectedChannel != nil && [channelIdOfMessage isEqualToString:self.selectedChannel.snowflake]) {
-            DCChannel *channel = [self.channels objectForKey:channelIdOfMessage];
-            if (!channel) channel = self.selectedChannel;
-            BOOL previouslyUnread = channel.unread;
-            NSInteger previousMentions = channel.mentionCount;
-            [channel setLastMessageId:messageId];
-            [channel checkIfRead];
-            BOOL needsMenuRefresh = (previouslyUnread != channel.unread ||
-                                     previousMentions != channel.mentionCount ||
-                                     channel.type == 1 || channel.type == 3);
+- (void)repositionPrivateChannel:(DCChannel *)channel {
+    DCGuild *guild = channel.parentGuild;
+    if (!guild || guild.snowflake.length) return;
+    @synchronized (guild) {
+        NSUInteger oldIndex = [guild.channels indexOfObjectIdenticalTo:channel];
+        if (oldIndex == NSNotFound) return;
+        DCChannel *previous = oldIndex > 0 ? [guild.channels objectAtIndex:oldIndex - 1] : nil;
+        DCChannel *next = oldIndex + 1 < guild.channels.count ? [guild.channels objectAtIndex:oldIndex + 1] : nil;
+        if ((!previous || DCCompareMessageIDs(previous.lastMessageId, channel.lastMessageId) != NSOrderedAscending) &&
+            (!next || DCCompareMessageIDs(channel.lastMessageId, next.lastMessageId) != NSOrderedAscending)) return;
+        [guild.channels removeObjectAtIndex:oldIndex];
+        NSUInteger index = 0;
+        for (DCChannel *candidate in guild.channels) {
+            if (DCCompareMessageIDs(channel.lastMessageId, candidate.lastMessageId) == NSOrderedDescending) break;
+            index++;
+        }
+        [guild.channels insertObject:channel atIndex:index];
+    }
+}
+
+- (void)publishChannelActivity:(DCChannel *)channel
+                    oldUnread:(BOOL)oldUnread
+                  oldMentions:(NSInteger)oldMentions
+                latestChanged:(BOOL)latestChanged {
+    [channel refreshUnreadState];
+    BOOL unreadChanged = oldUnread != channel.unread || oldMentions != channel.mentionCount;
+    if (unreadChanged) [channel.parentGuild checkIfRead];
+    BOOL privateChannel = channel.type == DCChannelTypeDM || channel.type == DCChannelTypeGroupDM;
+    if (latestChanged && privateChannel) [self repositionPrivateChannel:channel];
+    if ((unreadChanged || (latestChanged && privateChannel)) && channel.snowflake.length) {
+        NSString *channelID = channel.snowflake;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSNotificationCenter.defaultCenter postNotificationName:@"MESSAGE ACK"
+                                                              object:self
+                                                            userInfo:@{@"channelId": channelID}];
+        });
+    }
+}
+
+- (void)recordRetrievedMessageID:(NSString *)messageID forChannel:(DCChannel *)channel {
+    NSAssert([NSThread isMainThread], @"Channel activity must be committed on main");
+    if (!channel.snowflake.length || ![messageID isKindOfClass:[NSString class]] || !messageID.length ||
+        [self.channels objectForKey:channel.snowflake] != channel) return;
+
+    if (!self.readyReadStateAvailable) {
+        if (channel.retrievedActivityGeneration != self.reconnectGeneration) {
+            channel.retrievedActivityMessageID = nil;
+            channel.retrievedActivityGeneration = self.reconnectGeneration;
+        }
+        if (DCCompareMessageIDs(messageID, channel.retrievedActivityMessageID) == NSOrderedDescending)
+            channel.retrievedActivityMessageID = messageID;
+    }
+    if (DCCompareMessageIDs(messageID, channel.lastMessageId) != NSOrderedDescending) return;
+
+    // REST establishes activity, not an authoritative read cursor or mention count.
+    if (!channel.lastGatewayActivityMessageID)
+        channel.lastGatewayActivityMessageID = [channel.lastMessageId isKindOfClass:[NSString class]]
+            ? channel.lastMessageId : @"";
+    BOOL oldUnread = channel.unread;
+    NSInteger oldMentions = channel.mentionCount;
+    channel.lastMessageId = messageID;
+    [self publishChannelActivity:channel oldUnread:oldUnread oldMentions:oldMentions latestChanged:YES];
+    DCPerfLog(@"ActivityPerf", @"REST advanced channel %@ latest=%@ unread=%d ready=%d",
+              channel.snowflake, messageID, channel.unread, self.readyReadStateAvailable);
+}
+
+- (void)resolveMissingPrivateChannel:(NSString *)channelID messageID:(NSString *)messageID {
+    if (![self privateGuild] || !self.token.length) return;
+    if (!self.pendingPrivateChannelLookups)
+        self.pendingPrivateChannelLookups = [NSMutableDictionary dictionary];
+    NSMutableDictionary *pending = [self.pendingPrivateChannelLookups objectForKey:channelID];
+    if (pending) {
+        if (DCCompareMessageIDs(messageID, pending[@"messageID"]) == NSOrderedDescending)
+            pending[@"messageID"] = messageID;
+        return;
+    }
+    if (self.pendingPrivateChannelLookups.count >= 4) return;
+    pending = [NSMutableDictionary dictionaryWithObject:messageID forKey:@"messageID"];
+    [self.pendingPrivateChannelLookups setObject:pending forKey:channelID];
+    NSString *token = [self.token copy];
+    NSUInteger generation = self.reconnectGeneration;
+    NSMutableURLRequest *request = [DCServerCommunicator
+        requestWithPath:[NSString stringWithFormat:@"/channels/%@", channelID] token:token];
+    [request setValue:@"no-store" forHTTPHeaderField:@"Cache-Control"];
+    [request setTimeoutInterval:12.0];
+    DCPerfLog(@"ActivityPerf", @"Resolving missing private channel %@", channelID);
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        @autoreleasepool {
+            NSHTTPURLResponse *response = nil;
+            NSData *data = [NSURLConnection sendSynchronousRequest:request returningResponse:&response error:nil];
+            id payload = (data && response.statusCode == 200)
+                ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
             dispatch_async(dispatch_get_main_queue(), ^{
-                [NSNotificationCenter.defaultCenter postNotificationName:@"MESSAGE CREATE" object:self userInfo:d];
-                if (needsMenuRefresh && channelIdOfMessage.length) {
-                    [NSNotificationCenter.defaultCenter postNotificationName:@"MESSAGE ACK"
-                                                                      object:self
-                                                                    userInfo:@{@"channelId": channelIdOfMessage}];
+                if (generation != self.reconnectGeneration || ![self.token isEqualToString:token] ||
+                    [self.pendingPrivateChannelLookups objectForKey:channelID] != pending) return;
+                DCChannel *channel = [self.channels objectForKey:channelID];
+                if (!channel && [payload isKindOfClass:[NSDictionary class]] &&
+                    [[payload objectForKey:@"id"] isEqual:channelID]) {
+                    id type = [payload objectForKey:@"type"];
+                    id guildID = [payload objectForKey:@"guild_id"];
+                    if ([type isKindOfClass:[NSNumber class]] &&
+                        ([type integerValue] == DCChannelTypeDM || [type integerValue] == DCChannelTypeGroupDM) &&
+                        (!guildID || guildID == [NSNull null]) && [self privateGuild]) {
+                        [self handleChannelCreateWithData:payload];
+                        channel = [self.channels objectForKey:channelID];
+                        if (channel) channel.lastGatewayActivityMessageID = channel.lastMessageId ?: @"";
+                    }
+                }
+                if (channel && (channel.type == DCChannelTypeDM || channel.type == DCChannelTypeGroupDM)) {
+                    [self.pendingPrivateChannelLookups removeObjectForKey:channelID];
+                    [self recordRetrievedMessageID:pending[@"messageID"] forChannel:channel];
+                    if (DCCompareMessageIDs(pending[@"messageID"], channel.lastGatewayActivityMessageID) == NSOrderedDescending)
+                        channel.lastGatewayActivityMessageID = pending[@"messageID"];
+                    DCPerfLog(@"ActivityPerf", @"Resolved private channel %@", channelID);
+                } else {
+                    DCPerfLog(@"ActivityPerf", @"Private channel lookup failed %@", channelID);
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                        if ([self.pendingPrivateChannelLookups objectForKey:channelID] == pending)
+                            [self.pendingPrivateChannelLookups removeObjectForKey:channelID];
+                    });
                 }
             });
-        } else {
-            DCChannel *channelOfMessage = [self.channels objectForKey:channelIdOfMessage];
-            if (!channelOfMessage) return;
-            BOOL previouslyUnread = channelOfMessage.unread;
-            NSInteger previousMentions = channelOfMessage.mentionCount;
-            channelOfMessage.lastMessageId = messageId;
-            
-            // Messages authored by the current user remain read.
-            NSString *authorId = [d valueForKeyPath:@"author.id"];
-            if (![authorId isEqualToString:self.snowflake]) {
-                // Increment mention count for DMs
-                if (channelOfMessage.type == 1 || channelOfMessage.type == 3) {
-                    channelOfMessage.mentionCount += 1;
-                } else {
-                    // Check for mentions in guild channels
-                    BOOL mentionEveryone = [[d objectForKey:@"mention_everyone"] boolValue];
-                    
-                    // Check for direct user mention
-                    BOOL mentionedDirectly = NO;
-                    NSArray *mentions = [d objectForKey:@"mentions"];
-                    for (NSDictionary *user in mentions) {
-                        if ([[user objectForKey:@"id"] isEqualToString:self.snowflake]) {
-                            mentionedDirectly = YES;
-                            break;
-                        }
-                    }
-                    
-                    if (mentionedDirectly || mentionEveryone) {
-                        channelOfMessage.mentionCount += 1;
+        }
+    });
+}
+
+- (void)handleMessageCreateWithData:(NSDictionary *)d {
+    NSString *channelID = [d objectForKey:@"channel_id"];
+    NSString *messageID = [d objectForKey:@"id"];
+    if (![channelID isKindOfClass:[NSString class]] || !channelID.length ||
+        ![messageID isKindOfClass:[NSString class]] || !messageID.length) return;
+    BOOL selected = [channelID isEqualToString:self.selectedChannel.snowflake];
+    DCChannel *channel = [self.channels objectForKey:channelID];
+    if (!channel && selected) channel = self.selectedChannel;
+    if (!channel) {
+        id guildID = [d objectForKey:@"guild_id"];
+        if (!guildID || guildID == [NSNull null])
+            [self resolveMissingPrivateChannel:channelID messageID:messageID];
+        return;
+    }
+
+    BOOL oldUnread = channel.unread;
+    NSInteger oldMentions = channel.mentionCount;
+    NSString *gatewayWatermark = channel.lastGatewayActivityMessageID ?: channel.lastMessageId;
+    BOOL newGatewayMessage = DCCompareMessageIDs(messageID, gatewayWatermark) == NSOrderedDescending;
+    BOOL latestChanged = newGatewayMessage &&
+        DCCompareMessageIDs(messageID, channel.lastMessageId) == NSOrderedDescending;
+    if (latestChanged) channel.lastMessageId = messageID;
+    if (newGatewayMessage) {
+        channel.lastGatewayActivityMessageID = messageID;
+        id author = [d objectForKey:@"author"];
+        NSString *authorID = [author isKindOfClass:[NSDictionary class]] ? [author objectForKey:@"id"] : nil;
+        if (![authorID isKindOfClass:[NSString class]]) authorID = nil;
+        BOOL authoredBySelf = [authorID isEqual:self.snowflake];
+        BOOL beyondReadCursor = DCCompareMessageIDs(messageID, channel.lastReadMessageId) == NSOrderedDescending;
+        if (beyondReadCursor && authorID.length && !authoredBySelf) {
+            id everyone = [d objectForKey:@"mention_everyone"];
+            BOOL mentioned = channel.type == DCChannelTypeDM || channel.type == DCChannelTypeGroupDM ||
+                ([everyone respondsToSelector:@selector(boolValue)] && [everyone boolValue]);
+            id mentions = [d objectForKey:@"mentions"];
+            if (!mentioned && [mentions isKindOfClass:[NSArray class]]) {
+                for (NSDictionary *user in mentions) {
+                    if ([user isKindOfClass:[NSDictionary class]] &&
+                        [[user objectForKey:@"id"] isEqual:self.snowflake]) {
+                        mentioned = YES;
+                        break;
                     }
                 }
-                [channelOfMessage checkIfRead];
-            } else {
-                // Advance lastReadMessageId for messages authored by the current user.
-                channelOfMessage.lastReadMessageId = messageId;
             }
-            
-            BOOL needsMenuRefresh = (previouslyUnread != channelOfMessage.unread ||
-                                     previousMentions != channelOfMessage.mentionCount ||
-                                     channelOfMessage.type == 1 || channelOfMessage.type == 3);
-            if (needsMenuRefresh && channelIdOfMessage.length) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [NSNotificationCenter.defaultCenter postNotificationName:@"MESSAGE ACK"
-                                                                      object:self
-                                                                    userInfo:@{@"channelId": channelIdOfMessage}];
-                });
-            }
+            if (mentioned) channel.mentionCount += 1;
+        } else if (beyondReadCursor && authoredBySelf && !selected) {
+            channel.lastReadMessageId = messageID;
         }
+    }
+    [self publishChannelActivity:channel oldUnread:oldUnread oldMentions:oldMentions latestChanged:latestChanged];
+    if (selected) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSNotificationCenter.defaultCenter postNotificationName:@"MESSAGE CREATE" object:self userInfo:d];
+        });
     }
 }
 
@@ -2303,7 +2763,8 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
  * and channel instances whenever their snowflakes still exist, patch them from
  * READY, and only allocate/remove entities for actual structural differences.
  */
-- (DCGuild *)reconcilePrivateChannelsFromReady:(NSArray *)privateChannels {
+- (DCGuild *)reconcilePrivateChannelsFromReady:(NSArray *)privateChannels
+                         earlyCreatedChannels:(NSSet *)earlyCreatedChannels {
     DCGuild *privateGuild = [self privateGuild];
     if (!privateGuild) {
         privateGuild = [DCGuild new];
@@ -2336,7 +2797,7 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
             if (!channel || (channel.parentGuild && channel.parentGuild.snowflake))
                 channel = [self channelInGuild:privateGuild withSnowflake:channelID];
 
-            BOOL created = (channel == nil);
+            BOOL created = (channel == nil || [earlyCreatedChannels containsObject:channel]);
             if (!channel) channel = [DCChannel new];
 
             UIImage *existingIcon = channel.icon;
@@ -2498,8 +2959,14 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     }
 
 
-    CFAbsoluteTime reconciliationBegan = CFAbsoluteTimeGetCurrent();
-    BOOL shouldYield = [[NSProcessInfo processInfo] physicalMemory] <= (512ULL * 1024ULL * 1024ULL);
+    CFTimeInterval reconciliationBegan = DCPerfNow();
+    BOOL constrainedDevice = [[NSProcessInfo processInfo] physicalMemory] <= (512ULL * 1024ULL * 1024ULL);
+    CFTimeInterval sliceBudget = constrainedDevice ? 0.012 : 0.016;
+    __block CFTimeInterval sliceQueuedAt = 0;
+    __block CFTimeInterval firstSliceWait = 0;
+    __block CFTimeInterval totalSliceWait = 0;
+    __block CFTimeInterval maxSliceWait = 0;
+    __block NSUInteger continuationCount = 0;
     __block NSUInteger nextGuildIndex = 0;
     __block NSUInteger sliceCount = 0;
     __block CFTimeInterval activeMainTime = 0;
@@ -2508,10 +2975,23 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     // Reconcile one guild at a time so UIKit never observes a half-updated guild.
     // Later Gateway events remain queued until the final callback completes.
     void (^advance)(void) = [^{
-        CFAbsoluteTime sliceBegan = CFAbsoluteTimeGetCurrent();
+        CFTimeInterval sliceBegan = DCPerfNow();
         if (generation != self.readyCommitGeneration) {
             if (completion) completion(nil, activeMainTime);
             return;
+        }
+        CFTimeInterval queueWait = MAX(0.0, sliceBegan - sliceQueuedAt);
+        if (sliceCount == 0) {
+            firstSliceWait = queueWait;
+        } else {
+            totalSliceWait += queueWait;
+            maxSliceWait = MAX(maxSliceWait, queueWait);
+            continuationCount++;
+        }
+        if (queueWait >= 0.050) {
+            DCPerfLog(@"GatewayPerf", @"READY guild slice %lu queue gap %.3fs (next guild %lu/%lu)",
+                      (unsigned long)(sliceCount + 1), queueWait,
+                      (unsigned long)nextGuildIndex, (unsigned long)guildJsons.count);
         }
         while (nextGuildIndex < guildJsons.count) {
             NSUInteger i = nextGuildIndex++;
@@ -2552,6 +3032,7 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
                     ? [mergedMembers objectAtIndex:i] : nil;
 
                 DCGuild *guild = [existingGuildsByID objectForKey:guildID];
+                BOOL alreadyRegistered = guild && [[guildData objectForKey:@"channels"] isKindOfClass:[NSArray class]];
                 if (guild) {
                     NSMutableDictionary *snapshot = [guildData mutableCopy];
                     if (members) [snapshot setObject:members forKey:@"members"];
@@ -2567,33 +3048,47 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
                 } else {
                     guild = [DCTools convertJsonGuild:guildData withMembers:members];
                     if (!guild) continue;
+                    DCEmojiStore *preparedStore = [preparedEmojisByGuild objectForKey:guildID];
+                    if (preparedStore) guild.emojiStore = preparedStore;
+                    [self replaceEmojiStore:guild.emojiStore forGuild:guild];
                     newGuilds++;
                 }
 
                 [result addObject:guild];
-                for (DCChannel *channel in [guild channelsSnapshot]) {
-                    NSString *channelID = channel.snowflake;
-                    if (!channelID) continue;
-                    if ([self.channels objectForKey:channelID] == channel) {
-                        perf.unchangedGuildPublishRegistrations++;
-                    } else {
-                        [self.channels setObject:channel forKey:channelID];
+                if (alreadyRegistered) {
+                    perf.skippedGuildPublishPasses++;
+                } else {
+                    for (DCChannel *channel in [guild channelsSnapshot]) {
+                        NSString *channelID = channel.snowflake;
+                        if (!channelID) continue;
+                        if ([self.channels objectForKey:channelID] == channel) {
+                            perf.unchangedGuildPublishRegistrations++;
+                        } else {
+                            [self.channels setObject:channel forKey:channelID];
+                        }
                     }
                 }
             }
-            if (shouldYield && CFAbsoluteTimeGetCurrent() - sliceBegan >= 0.012) break;
+            if (DCPerfNow() - sliceBegan >= sliceBudget) break;
         }
 
-        CFTimeInterval sliceTime = CFAbsoluteTimeGetCurrent() - sliceBegan;
+        CFTimeInterval sliceTime = DCPerfNow() - sliceBegan;
         activeMainTime += sliceTime;
         maxSliceTime = MAX(maxSliceTime, sliceTime);
         sliceCount++;
         if (nextGuildIndex < guildJsons.count) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.008 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), weakAdvance);
+            // Retain the continuation until it runs without creating a block cycle.
+            void (^continuation)(void) = weakAdvance;
+            sliceQueuedAt = DCPerfNow();
+            if (constrainedDevice) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.008 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), continuation);
+            } else {
+                dispatch_async(dispatch_get_main_queue(), continuation);
+            }
             return;
         }
-        CFAbsoluteTime finalizeBegan = CFAbsoluteTimeGetCurrent();
+        CFTimeInterval finalizeBegan = DCPerfNow();
         // The old code scanned the complete global channel dictionary once for
         // every guild. READY can make the same authoritative decision in one pass.
         CFAbsoluteTime staleSweepStarted = CFAbsoluteTimeGetCurrent();
@@ -2653,6 +3148,10 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
                (unsigned long)perf.rolesProcessed,
                perf.metadataEmojis, (unsigned long)perf.emojisProcessed,
                perf.metadataMembers, (unsigned long)perf.membersProcessed);
+        DBGLOG(@"[GatewayPerf] READY metadata reuse roles %lu reused / %lu rebuilt / %lu maps retained; emojis %lu reused / %lu rebuilt / %lu maps retained",
+               (unsigned long)perf.unchangedRoles, (unsigned long)perf.rebuiltRoles,
+               (unsigned long)perf.unchangedRoleMaps, (unsigned long)perf.unchangedEmojis,
+               (unsigned long)perf.rebuiltEmojis, (unsigned long)perf.unchangedEmojiMaps);
         DBGLOG(@"[GatewayPerf] READY channel detail setup %.3fs, resolve %.3fs, properties %.3fs, permissions %.3fs, membership %.3fs; overwrites %lu empty / %lu nonempty / %lu entries",
                perf.channelSetup, perf.channelResolve, perf.channelProperties,
                perf.channelPermissions, perf.channelMembership,
@@ -2666,15 +3165,24 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
                MAX(0.0, perf.channelMerge - perf.channelSetup -
                    perf.channelResolve - perf.channelProperties -
                    perf.channelPermissions - perf.channelMembership));
-        CFTimeInterval finalSlice = CFAbsoluteTimeGetCurrent() - finalizeBegan;
+        DBGLOG(@"[GatewayPerf] READY guild lists %lu prepared orders, %lu unchanged, %lu redundant registry passes skipped",
+               (unsigned long)perf.preparedChannelOrders, (unsigned long)perf.unchangedChannelOrders,
+               (unsigned long)perf.skippedGuildPublishPasses);
+        CFTimeInterval finalSlice = DCPerfNow() - finalizeBegan;
         activeMainTime += finalSlice;
         maxSliceTime = MAX(maxSliceTime, finalSlice);
         DBGLOG(@"[GatewayPerf] READY guild slices %lu max %.3fs active %.3fs elapsed %.3fs (finalize %.3fs)",
                (unsigned long)sliceCount, maxSliceTime, activeMainTime,
-               CFAbsoluteTimeGetCurrent() - reconciliationBegan, finalSlice);
+               DCPerfNow() - reconciliationBegan, finalSlice);
+        DBGLOG(@"[GatewayPerf] READY guild scheduling %@ initial %.3fs continuations %lu wait total %.3fs avg %.3fs max %.3fs tail %.3fs",
+               constrainedDevice ? @"timer" : @"main-queue",
+               firstSliceWait, (unsigned long)continuationCount, totalSliceWait,
+               continuationCount ? totalSliceWait / continuationCount : 0.0,
+               maxSliceWait, DCPerfNow() - sliceBegan);
         if (completion) completion(result, activeMainTime);
     } copy];
     weakAdvance = advance;
+    sliceQueuedAt = DCPerfNow();
     dispatch_async(dispatch_get_main_queue(), advance);
 }
 
@@ -2729,7 +3237,8 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
             [DCContentManager processedFolderMiniGuildIcon:source];
 
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (![guild.iconID isEqualToString:iconHash]) return;
+                if (![guild.iconID isEqualToString:iconHash] ||
+                    ![self.guilds containsObject:guild]) return;
                 guild.icon = source;
                 [NSNotificationCenter.defaultCenter postNotificationName:@"RELOAD GUILD"
                                                                   object:guild];
@@ -2829,7 +3338,7 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
           preparedChannelCommits:(NSDictionary *)preparedChannelCommits
               preparedChannelOrder:(NSArray *)preparedChannelOrder
                  preparedRoles:(NSMutableDictionary *)preparedRoles
-                preparedEmojis:(NSMutableDictionary *)preparedEmojis
+                preparedEmojis:(DCEmojiStore *)preparedEmojis
                             perf:(DCReadyGuildReconcilePerf *)perf {
     CFAbsoluteTime metadataStarted = CFAbsoluteTimeGetCurrent();
     CFAbsoluteTime metadataPartStarted = metadataStarted;
@@ -2842,23 +3351,75 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     // recalculating channel permission state.
     metadataPartStarted = CFAbsoluteTimeGetCurrent();
     id rawRoles = [d objectForKey:@"roles"];
-    if (forReady && [preparedRoles isKindOfClass:[NSMutableDictionary class]]) {
-        // These role objects were created from immutable READY JSON on the
-        // Gateway queue. Preserve any already-loaded icon bitmap from the old
-        // canonical objects, then publish the replacement dictionary in one
-        // short main-thread operation.
-        NSDictionary *oldRoles = guild.roles;
+    BOOL retainedRoleRecords = NO;
+    if (forReady && [preparedRoles isKindOfClass:[NSMutableDictionary class]] && guild.roles.count == preparedRoles.count) {
+        NSDictionary *records = [guild roleRecordsSnapshot];
+        retainedRoleRecords = YES;
         for (NSString *roleID in preparedRoles) {
-            DCRole *newRole = [preparedRoles objectForKey:roleID];
-            DCRole *oldRole = [oldRoles objectForKey:roleID];
-            if (oldRole.icon && !newRole.icon) newRole.icon = oldRole.icon;
+            NSDictionary *data = preparedRoles[roleID];
+            NSDictionary *record = records[roleID];
+            id colors = data[@"colors"];
+            id color = [colors isKindOfClass:[NSDictionary class]] ? colors[@"primary_color"] : nil;
+            if (![color respondsToSelector:@selector(integerValue)]) color = data[@"color"];
+            if (!record || !DCEqualMetadataValues(record[@"id"], data[@"id"]) ||
+                !DCEqualMetadataValues(record[@"name"], data[@"name"]) ||
+                !DCEqualMetadataValues(record[@"icon"], data[@"icon"] == [NSNull null] ? nil : data[@"icon"]) ||
+                !DCEqualMetadataValues(record[@"emoji"], data[@"unicode_emoji"] == [NSNull null] ? nil : data[@"unicode_emoji"]) ||
+                !DCEqualMetadataValues(record[@"permissions"], data[@"permissions"]) ||
+                [record[@"color"] integerValue] != ([color respondsToSelector:@selector(integerValue)] ? [color integerValue] : 0) ||
+                [record[@"position"] integerValue] != [data[@"position"] intValue] ||
+                [record[@"flags"] integerValue] != 0 ||
+                [record[@"hoist"] boolValue] != [data[@"hoist"] boolValue] ||
+                [record[@"managed"] boolValue] != [data[@"managed"] boolValue] ||
+                [record[@"mentionable"] boolValue] != [data[@"mentionable"] boolValue]) { retainedRoleRecords = NO; break; }
         }
-        guild.roles = preparedRoles;
-        if (readyBulkCacheThread == [NSThread currentThread] && readyBulkRoles)
-            [readyBulkRoles addEntriesFromDictionary:preparedRoles];
-        else {
-            for (NSString *roleID in preparedRoles)
-                [self setRole:[preparedRoles objectForKey:roleID] forSnowflake:roleID];
+    }
+    if (retainedRoleRecords) {
+        if (perf) { perf->unchangedRoles += preparedRoles.count; perf->rolesProcessed += preparedRoles.count; perf->unchangedRoleMaps++; }
+        if (!guild.userRoles) guild.userRoles = [NSMutableArray array];
+        if (guild.snowflake && ![guild.userRoles containsObject:guild.snowflake]) [guild.userRoles insertObject:guild.snowflake atIndex:0];
+    } else if (forReady && [preparedRoles isKindOfClass:[NSMutableDictionary class]]) {
+        NSDictionary *oldRoles = guild.roles;
+        NSDictionary *registry = readyBulkCacheThread == [NSThread currentThread] ? readyBulkRoles : nil;
+        BOOL rebuildMap = !oldRoles || oldRoles.count != preparedRoles.count;
+        NSMutableDictionary *replacement = rebuildMap
+            ? [NSMutableDictionary dictionaryWithCapacity:preparedRoles.count] : nil;
+        for (NSString *roleID in preparedRoles) {
+            NSDictionary *roleData = [preparedRoles objectForKey:roleID];
+            DCRole *oldRole = [oldRoles objectForKey:roleID];
+            DCRole *registeredRole = registry ? [registry objectForKey:roleID] : [self roleForSnowflake:roleID];
+            DCRole *role = registeredRole ?: oldRole;
+            if (!DCReadyRoleMatchesJSON(role, roleData)) {
+                if (oldRole != role && DCReadyRoleMatchesJSON(oldRole, roleData)) {
+                    role = oldRole;
+                    if (perf) perf->unchangedRoles++;
+                } else {
+                    DCRole *newRole = [DCTools convertJsonRole:roleData cache:NO];
+                    if (!newRole) continue;
+                    // A pending image request belongs to its original object.
+                    UIImage *icon = role.icon;
+                    if (icon && icon.size.width > 0 && DCEqualMetadataValues(role.iconID, newRole.iconID))
+                        newRole.icon = icon;
+                    role = newRole;
+                    if (perf) perf->rebuiltRoles++;
+                }
+            } else if (perf) {
+                perf->unchangedRoles++;
+            }
+            if (!replacement && role != oldRole)
+                replacement = [oldRoles mutableCopy];
+            if (replacement) [replacement setObject:role forKey:roleID];
+            if (registeredRole != role) [self setRole:role forSnowflake:roleID];
+        }
+        if (replacement) {
+            if (!rebuildMap) {
+                for (NSString *roleID in oldRoles) {
+                    if (![preparedRoles objectForKey:roleID]) [replacement removeObjectForKey:roleID];
+                }
+            }
+            guild.roles = replacement;
+        } else if (perf) {
+            perf->unchangedRoleMaps++;
         }
         if (perf) perf->rolesProcessed += preparedRoles.count;
         if (!guild.userRoles) guild.userRoles = [NSMutableArray array];
@@ -2886,33 +3447,16 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
 
     metadataPartStarted = CFAbsoluteTimeGetCurrent();
     id rawEmojis = [d objectForKey:@"emojis"];
-    if (forReady && [preparedEmojis isKindOfClass:[NSMutableDictionary class]]) {
-        NSDictionary *oldEmojis = guild.emojis;
-        for (NSString *emojiID in preparedEmojis) {
-            DCEmoji *newEmoji = [preparedEmojis objectForKey:emojiID];
-            DCEmoji *oldEmoji = [oldEmojis objectForKey:emojiID];
-            if (oldEmoji.image && !newEmoji.image) newEmoji.image = oldEmoji.image;
+    DCEmojiStore *store = preparedEmojis;
+    if (!store && [rawEmojis isKindOfClass:[NSArray class]]) store = [DCEmojiStore storeWithJSON:rawEmojis];
+    if (store) {
+        if ([guild.emojiStore.fingerprint isEqualToString:store.fingerprint]) {
+            if (perf) { perf->unchangedEmojiMaps++; perf->unchangedEmojis += store.emojiIDs.count; }
+        } else {
+            [self replaceEmojiStore:store forGuild:guild];
+            if (perf) perf->rebuiltEmojis += store.emojiIDs.count;
         }
-        guild.emojis = preparedEmojis;
-        if (readyBulkCacheThread == [NSThread currentThread] && readyBulkEmojis)
-            [readyBulkEmojis addEntriesFromDictionary:preparedEmojis];
-        else {
-            for (NSString *emojiID in preparedEmojis)
-                [self setEmoji:[preparedEmojis objectForKey:emojiID] forSnowflake:emojiID];
-        }
-        if (perf) perf->emojisProcessed += preparedEmojis.count;
-    } else if ([rawEmojis isKindOfClass:[NSArray class]]) {
-        NSMutableDictionary *emojis = [NSMutableDictionary dictionaryWithCapacity:[rawEmojis count]];
-        for (NSDictionary *emojiData in rawEmojis) {
-            if (![emojiData isKindOfClass:[NSDictionary class]]) continue;
-            DCEmoji *emoji = [DCTools convertJsonEmoji:emojiData cache:YES];
-            NSString *emojiID = [emojiData objectForKey:@"id"];
-            if (emoji && [emojiID isKindOfClass:[NSString class]]) {
-                [emojis setObject:emoji forKey:emojiID];
-                if (perf) perf->emojisProcessed++;
-            }
-        }
-        guild.emojis = emojis;
+        if (perf) perf->emojisProcessed += store.emojiIDs.count;
     }
     if (perf)
         perf->metadataEmojis += CFAbsoluteTimeGetCurrent() - metadataPartStarted;
@@ -3083,13 +3627,11 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     }
 
     if (hasChannelSnapshot) {
-        // Rebuild the visible membership array directly. This replaces a
-        // per-channel linear membership scan plus a second stale-list pass.
-        @synchronized (guild) {
-            [guild.channels setArray:authoritativeVisibleChannels];
-        }
-
         if (!forReady) {
+            @synchronized (guild) {
+                [guild.channels setArray:authoritativeVisibleChannels];
+            }
+
             // Live GUILD_CREATE still needs immediate stale retirement. READY
             // defers this to one global sweep in reconcileReadyGuilds:.
             NSArray *allKnownIDs = [[self.channels allKeys] copy];
@@ -3108,28 +3650,35 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
 
     CFAbsoluteTime sortStarted = CFAbsoluteTimeGetCurrent();
     BOOL appliedPreparedOrder = NO;
-    NSUInteger visibleChannelCount;
-    @synchronized (guild) {
-        visibleChannelCount = guild.channels.count;
-    }
-    if (forReady && [preparedChannelOrder isKindOfClass:[NSArray class]] &&
-        preparedChannelOrder.count == visibleChannelCount) {
-        NSMutableArray *ordered =
-            [NSMutableArray arrayWithCapacity:preparedChannelOrder.count];
+    if (forReady && hasChannelSnapshot && [preparedChannelOrder isKindOfClass:[NSArray class]] &&
+        preparedChannelOrder.count == authoritativeVisibleChannels.count) {
+        NSMutableArray *ordered = [NSMutableArray arrayWithCapacity:preparedChannelOrder.count];
         for (NSString *channelID in preparedChannelOrder) {
             DCChannel *orderedChannel = [listedByID objectForKey:channelID];
-            if (orderedChannel && DCChannelTypeAppearsInGuildList(orderedChannel.type) &&
-                (orderedChannel.type == DCChannelTypeGuildCategory || orderedChannel.readable))
-                [ordered addObject:orderedChannel];
+            if (!orderedChannel || ![authoritativeVisibleIDs containsObject:channelID]) break;
+            [authoritativeVisibleIDs removeObject:channelID];
+            [ordered addObject:orderedChannel];
         }
-        if (ordered.count == visibleChannelCount) {
+        if (ordered.count == authoritativeVisibleChannels.count) {
             @synchronized (guild) {
-                [guild.channels setArray:ordered];
+                if ([guild.channels isEqualToArray:ordered]) {
+                    if (perf) perf->unchangedChannelOrders++;
+                } else {
+                    [guild.channels setArray:ordered];
+                }
             }
+            if (perf) perf->preparedChannelOrders++;
             appliedPreparedOrder = YES;
         }
     }
-    if (!appliedPreparedOrder) [self resortChannelsForGuild:guild];
+    if (!appliedPreparedOrder) {
+        if (forReady && hasChannelSnapshot) {
+            @synchronized (guild) {
+                [guild.channels setArray:authoritativeVisibleChannels];
+            }
+        }
+        [self resortChannelsForGuild:guild];
+    }
     if (perf)
         perf->channelSort += CFAbsoluteTimeGetCurrent() - sortStarted;
 
@@ -3213,6 +3762,7 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     BOOL created = (guild == nil);
     if (created) {
         guild = [DCTools convertJsonGuild:d withMembers:nil];
+        [self replaceEmojiStore:guild.emojiStore forGuild:guild];
         if (!guild) return;
         if (!self.guilds) self.guilds = [NSMutableArray array];
         [self.guilds addObject:guild];
@@ -3307,7 +3857,11 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
             [self.channels removeObjectForKey:channelID];
         }
     }
+    [self discardCachedEmojiGuild:guild];
     [self.guilds removeObject:guild];
+    NSMutableDictionary *roleGuilds = [self.cachedRoleGuilds mutableCopy];
+    [roleGuilds removeObjectsForKeys:[guild.roles allKeys]];
+    self.cachedRoleGuilds = roleGuilds;
 
     // Drop guild-scoped identity metadata while keeping canonical users.
     for (DCUser *user in [self.loadedUsers allValues]) {
@@ -3319,8 +3873,8 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     [self clearResolvedGuildProfilesForGuildID:guildID];
     for (NSString *roleID in [guild.roles allKeys])
         [self.loadedRoles removeObjectForKey:roleID];
-    for (NSString *emojiID in [guild.emojis allKeys])
-        [self.loadedEmojis removeObjectForKey:emojiID];
+    NSArray *removedEmojiIDs = [guild deferredEmojiIDs];
+    dispatch_barrier_async(self.accessQueue, ^{ [self.loadedEmojis removeObjectsForKeys:removedEmojiIDs]; });
 
     [self.currentUserInfo.guildPositions removeObject:guildID];
     for (DCGuildFolder *folder in self.currentUserInfo.guildFolders) {
@@ -3413,22 +3967,9 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     DCGuild *guild = [self guildWithSnowflake:guildID];
     if (!guild) return;
 
-    // Remove only this guild's previous IDs from the global registry. External
-    // emojis synthesized by message tokens and emojis from other guilds stay.
-    NSArray *oldIDs = [[guild.emojis allKeys] copy];
-    for (NSString *emojiID in oldIDs) {
-        [self.loadedEmojis removeObjectForKey:emojiID];
-    }
-
-    NSMutableDictionary *emojis = [NSMutableDictionary dictionary];
-    for (NSDictionary *jsonEmoji in emojiData) {
-        if (![jsonEmoji isKindOfClass:[NSDictionary class]]) continue;
-        NSString *emojiID = [jsonEmoji objectForKey:@"id"];
-        if (![emojiID isKindOfClass:[NSString class]]) continue;
-        DCEmoji *emoji = [DCTools convertJsonEmoji:jsonEmoji cache:YES];
-        if (emoji) [emojis setObject:emoji forKey:emojiID];
-    }
-    guild.emojis = emojis;
+    DCEmojiStore *store = [DCEmojiStore storeWithJSON:emojiData];
+    if (!store || [store.fingerprint isEqualToString:guild.emojiStore.fingerprint]) return;
+    [self replaceEmojiStore:store forGuild:guild];
 
     dispatch_async(dispatch_get_main_queue(), ^{
         [NSNotificationCenter.defaultCenter
@@ -3575,6 +4116,27 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     channel.writeable = canWrite;
 }
 
+- (void)applyChannelLatestMessageID:(NSString *)messageID toChannel:(DCChannel *)channel {
+    NSString *latestID = [messageID isKindOfClass:[NSString class]] ? messageID : nil;
+    if (self.readyCommitInProgress) {
+        BOOL preserveActivity = channel.retrievedActivityMessageID.length &&
+            channel.retrievedActivityGeneration == self.reconnectGeneration &&
+            DCCompareMessageIDs(channel.retrievedActivityMessageID, latestID) == NSOrderedDescending;
+        // The server snapshot is the baseline for subsequent Gateway mention counts.
+        channel.lastGatewayActivityMessageID = preserveActivity ? (latestID ?: @"") : nil;
+        if (preserveActivity) {
+            latestID = channel.retrievedActivityMessageID;
+            DCPerfLog(@"ActivityPerf", @"READY preserved retrieved activity %@ latest=%@", channel.snowflake, latestID);
+        }
+    } else if (!channel.lastGatewayActivityMessageID && channel.lastMessageId) {
+        channel.lastGatewayActivityMessageID = [channel.lastMessageId isKindOfClass:[NSString class]]
+            ? channel.lastMessageId : @"";
+    }
+    channel.lastMessageId = latestID;
+    // READY imports the read cursors separately and recomputes guild aggregates once.
+    if (!self.readyCommitInProgress) [channel refreshUnreadState];
+}
+
 - (void)mergeChannel:(DCChannel *)channel
              fromData:(NSDictionary *)d
                 guild:(DCGuild *)guild {
@@ -3594,17 +4156,18 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
                  perf:(DCReadyGuildReconcilePerf *)perf {
     CFAbsoluteTime propertiesStarted = CFAbsoluteTimeGetCurrent();
     if (preparedCommit) {
-        if (preparedCommit.snowflake.length) channel.snowflake = preparedCommit.snowflake;
+        if (preparedCommit.snowflake.length && !DCEqualMetadataValues(channel.snowflake, preparedCommit.snowflake))
+            channel.snowflake = preparedCommit.snowflake;
         DCReadyChannelCommitFields fields = preparedCommit.fields;
-        if (fields & DCReadyChannelCommitHasParentID)
+        if ((fields & DCReadyChannelCommitHasParentID) && !DCEqualMetadataValues(channel.parentID, preparedCommit.parentID))
             channel.parentID = preparedCommit.parentID;
-        if (fields & DCReadyChannelCommitHasName)
+        if ((fields & DCReadyChannelCommitHasName) && !DCEqualMetadataValues(channel.name, preparedCommit.name))
             channel.name = preparedCommit.name;
         if (fields & DCReadyChannelCommitHasLastMessageID)
-            channel.lastMessageId = preparedCommit.lastMessageID;
-        if (fields & DCReadyChannelCommitHasType)
+            [self applyChannelLatestMessageID:preparedCommit.lastMessageID toChannel:channel];
+        if ((fields & DCReadyChannelCommitHasType) && channel.type != preparedCommit.type)
             channel.type = preparedCommit.type;
-        if (fields & DCReadyChannelCommitHasPosition)
+        if ((fields & DCReadyChannelCommitHasPosition) && channel.position != preparedCommit.position)
             channel.position = preparedCommit.position;
         if (fields & DCReadyChannelCommitHasIconID) {
             NSString *newIconID = preparedCommit.iconID;
@@ -3626,7 +4189,7 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
 
         if ([d objectForKey:@"last_message_id"] != nil) {
             value = [d objectForKey:@"last_message_id"];
-            channel.lastMessageId = [value isKindOfClass:[NSString class]] ? value : nil;
+            [self applyChannelLatestMessageID:value toChannel:channel];
         }
 
         value = [d objectForKey:@"type"];
@@ -3660,9 +4223,10 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
         // READY comes from NSJSONSerialization with immutable collections.
         // The channel retains that array; rebuilding an identical array for
         // every channel adds allocations during the main-thread commit.
-        channel.permissionOverwrites = preparedCommit
-            ? (NSArray *)permissionOverwriteValue
-            : [NSArray arrayWithArray:permissionOverwriteValue];
+        if (preparedCommit)
+            [channel applyPreparedOverwrites:permissionOverwriteValue packedData:preparedCommit.packedOverwrites];
+        else
+            channel.permissionOverwrites = [NSArray arrayWithArray:permissionOverwriteValue];
     } else if (!channel.permissionOverwrites) {
         channel.permissionOverwrites = [NSArray array];
     }
@@ -3863,6 +4427,8 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     if (!channel) channel = [DCChannel new];
 
     [self mergeChannel:channel fromData:d guild:guild];
+    if (created && (channel.type == DCChannelTypeDM || channel.type == DCChannelTypeGroupDM))
+        channel.lastGatewayActivityMessageID = @"";
     [self.channels setObject:channel forKey:channelID];
 
     if (guild) {
@@ -3936,6 +4502,7 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     if (![channelID isKindOfClass:[NSString class]] || channelID.length == 0)
         return;
 
+    [self.pendingPrivateChannelLookups removeObjectForKey:channelID];
     DCChannel *channel = [self.channels objectForKey:channelID];
     DCGuild *guild = channel.parentGuild ?: [self guildForChannelPayload:d];
 
@@ -4367,23 +4934,51 @@ typedef struct {
 
 #pragma mark - WebSocket Event Handlers
 
-- (void)handleHelloWithData:(NSDictionary *)d {
-    __weak typeof(self) weakSelf = self;
+- (NSDictionary *)identifyPayload {
+    return @{
+        @"op" : @(DCGatewayOpCodeIdentify),
+        @"d" : @{
+            @"token" : self.token,
+            @"properties" : [DCServerCommunicator superProperties],
+            @"large_threshold" : @"50",
+            @"capabilities" : @(
+                DCGatewayCapabilitiesDebounceMessageReactions // not handling it anyways
+                | DCGatewayCapabilitiesLazyUserNotes          // not handling it anyways
+                | DCGatewayCapabilitiesDedupeUserObjects      // dedupe user objects in READY payload
+            ),
+        }
+    };
+}
 
+- (void)scheduleIdentifyBannerForSocket:(WSWebSocket *)socket {
+    __weak typeof(self) weakSelf = self;
+    __weak WSWebSocket *identifySocket = socket;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if ([weakSelf isCurrentGatewaySocket:identifySocket] && !weakSelf.didAuthenticate) {
+            [[DCConnectionPopup sharedPopup] showWithTitle:@"Downloading data…"];
+        }
+    });
+}
+
+- (void)handleHelloWithData:(NSDictionary *)d socket:(WSWebSocket *)socket identifiedEarly:(BOOL)identifiedEarly {
+    DCPerfLog(@"RecoveryPerf", @"HELLO handler entered");
+    if (![self isCurrentGatewaySocket:socket] || !self.token.length) return;
+    if ((self.coldStartCachePending || self.coldResumeCheckpoint) && !identifiedEarly) {
+        self.coldStartHello = d;
+        self.coldStartHelloSocket = socket;
+        DCPerfLog(@"LaunchPerf", @"HELLO deferred until cached baseline is ready");
+        return;
+    }
     NSTimeInterval heartbeatSeconds =
         [[d objectForKey:@"heartbeat_interval"] doubleValue] /
         1000.0;
 
     self.heartbeatInterval = heartbeatSeconds;
 
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [heartbeatTimer invalidate];
-        heartbeatTimer = nil;
-
-        if (self.applicationSuspended) {
-            return;
-        }
-
+    [heartbeatTimer invalidate];
+    heartbeatTimer = nil;
+    if (!self.applicationSuspended) {
         NSTimeInterval jitter =
             heartbeatSeconds *
             (arc4random_uniform(1000) / 1000.0);
@@ -4403,10 +4998,15 @@ typedef struct {
                                                    @(heartbeatSeconds)
                                            }
                                             repeats:NO];
-    });
+    }
+    if (identifiedEarly) {
+        [self scheduleIdentifyBannerForSocket:socket];
+        return;
+    }
     if (self.sequenceNumber && self.sessionId) {
-        DBGLOG(@"Sending Resume with sequence number %li, session ID %@", (long)self.sequenceNumber, self.sessionId);
+        DBGLOG(@"Sending Resume with sequence number %li", (long)self.sequenceNumber);
         // RESUME
+        DCPerfLog(@"RecoveryPerf", @"RESUME send requested");
         [self sendJSON:@{
             @"op" : @(DCGatewayOpCodeResume),
             @"d" : @{
@@ -4416,50 +5016,27 @@ typedef struct {
             }
         }];
     } else {
+        NSTimeInterval cooldownRemaining = MAX(0.0, self.nextIdentifyTime - DCPerfNow());
+        if (cooldownRemaining > 0.0) {
+            [self reconnectForSocket:socket immediate:YES minimumDelay:cooldownRemaining];
+            return;
+        }
+        [[DCCacheManager sharedInstance] invalidateGatewayCheckpoint];
+        self.nextIdentifyTime = DCPerfNow() + 5.0;
         DBGLOG(@"Sending Identify");
+        DCPerfLog(@"RecoveryPerf", @"IDENTIFY preparation/send requested");
         // A new session has a new authoritative presence baseline. Cached
         // statuses may be shown while READY is in flight, but only presence
         // dispatches received after this point count as live for merge ordering.
         self.livePresenceUserIDs = [NSMutableSet set];
         // Guild identity remains valid until an authoritative member update
         // changes it, including explicit removals from previous sessions.
-        [self sendJSON:@{
-            @"op" : @(DCGatewayOpCodeIdentify),
-            @"d" : @{
-                @"token" : self.token,
-                @"properties" : [DCServerCommunicator superProperties],
-                @"large_threshold" : @"50",
-                @"capabilities" : @(
-                    DCGatewayCapabilitiesDebounceMessageReactions // not handling it anyways
-                    | DCGatewayCapabilitiesLazyUserNotes          // not handling it anyways
-                    | DCGatewayCapabilitiesDedupeUserObjects      // dedupe user objects in READY payload
-                ),
-            }
-        }];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            if (!weakSelf.didAuthenticate && weakSelf.websocket) {
-                [[DCConnectionPopup sharedPopup] showWithTitle:@"Downloading data…"];
-            }
-        });
-        // Disable ability to identify until reenabled 5 seconds later.
-        // API only allows once identify every 5 seconds
-        self.canIdentify = false;
-        /* do not initialize guilds and channels here,
-           could cause concurrency issues while guilds and channels are being loaded */
-        dispatch_sync(dispatch_get_main_queue(), ^{
-            // loadedUsers is a canonical store and may have been restored from
-            // disk before this IDENTIFY. Do not throw it away here; READY will
-            // merge fresh user fields into those existing objects.
-            [self ensureLoadedUsersRegistry];
-
-            // Roles are still rebuilt from READY.  Emoji objects, however,
-            // may already have been synthesized from cached/external message
-            // tokens before IDENTIFY; preserve those so their image fetches and
-            // inline attachment lookups remain valid across authentication.
-            self.loadedRoles = NSMutableDictionary.new;
-            if (!self.loadedEmojis) self.loadedEmojis = NSMutableDictionary.new;
-        });
+        [self sendJSON:[self identifyPayload]];
+        [self scheduleIdentifyBannerForSocket:socket];
+        // Preserve the cached entity baseline while IDENTIFY is in flight.
+        [self ensureLoadedUsersRegistry];
+        self.loadedRoles = NSMutableDictionary.new;
+        if (!self.loadedEmojis) self.loadedEmojis = NSMutableDictionary.new;
     }
 }
 
@@ -4543,19 +5120,15 @@ typedef struct {
     // get data
     NSDictionary *d = [parsedJsonResponse objectForKey:@"d"];
 
-    // Get event type and sequence number
-    NSString *t         = [parsedJsonResponse objectForKey:@"t"];
-    self.sequenceNumber = [[parsedJsonResponse objectForKey:@"s"] integerValue];
+    // Sequence acceptance is connection-scoped before the handler runs.
+    NSString *t = [parsedJsonResponse objectForKey:@"t"];
     // received READY
     if (![[parsedJsonResponse objectForKey:@"t"] isKindOfClass:[NSString class]]) {
         return;
     }
 
     if ([t isEqualToString:@"READY"]) {
-        // dataCallback already runs Gateway state work off-main. Keep READY on
-        // that same ordered queue so later dispatches cannot overtake it.
-        [self handleReadyWithData:d];
-        return;
+        return; // READY is handled by the staged commit path.
     } else if ([t isEqualToString:PRESENCE_UPDATE_EVENT]) {
         [self handlePresenceUpdateEventWithData:d];
         return;
@@ -4691,21 +5264,19 @@ typedef struct {
         return;
     } else if ([t isEqualToString:RESUMED]) {
         DBGLOG(@"Gateway RESUMED successfully at sequence %li", (long)self.sequenceNumber);
-        self.didAuthenticate = true;
+        self.didAuthenticate = YES;
         self.reconnectAttempts = 0;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            // RESUMED does not carry READY/read_state. A same-process resume
-            // may continue using the read state imported by an earlier READY,
-            // but a cold resume restored from disk must not promote archived
-            // channel read cursors to authoritative live state.
-            self.readyReadStateAvailable = self.hasImportedReadStateThisProcess;
-            [self.alertView dismissWithClickedButtonIndex:0 animated:YES];
-            [[DCConnectionPopup sharedPopup] dismiss];
+        self.foregroundFastReconnect = NO;
+        DCPerfLog(@"RecoveryPerf", @"RESUMED main commit (read state imported=%d)", self.hasImportedReadStateThisProcess);
+        // RESUMED carries no authoritative read-state snapshot of its own.
+        self.readyReadStateAvailable = self.hasImportedReadStateThisProcess;
+        [self.alertView dismissWithClickedButtonIndex:0 animated:YES];
+        [[DCConnectionPopup sharedPopup] dismiss];
 
-            [NSNotificationCenter.defaultCenter
-                postNotificationName:@"CONNECTION_RESTORED"
-                              object:self];
-        });
+        [NSNotificationCenter.defaultCenter
+            postNotificationName:@"CONNECTION_RESTORED"
+                          object:self];
+        [self persistDurableGatewayStateWithCompletion:nil];
         return;
     } else if ([t isEqualToString:MESSAGE_CREATE]) {
         [self handleMessageCreateWithData:d];
@@ -4719,19 +5290,19 @@ typedef struct {
         });
         return;
     } else if ([t isEqualToString:MESSAGE_ACK]) {
-        NSString *channelId = [d objectForKey:@"channel_id"];
-        NSString *messageId = [d objectForKey:@"message_id"];
-        DCChannel *channel = [self.channels objectForKey:channelId];
+        NSString *channelID = [d objectForKey:@"channel_id"];
+        NSString *messageID = [d objectForKey:@"message_id"];
+        if (![channelID isKindOfClass:[NSString class]] || !channelID.length ||
+            ![messageID isKindOfClass:[NSString class]] || !messageID.length) return;
+        DCChannel *channel = [self.channels objectForKey:channelID];
         if (channel) {
-            channel.lastReadMessageId = messageId;
-            channel.mentionCount = 0;
-            [channel checkIfRead];
+            BOOL oldUnread = channel.unread;
+            NSInteger oldMentions = channel.mentionCount;
+            channel.lastReadMessageId = messageID;
+            id mentionCount = [d objectForKey:@"mention_count"];
+            channel.mentionCount = [mentionCount isKindOfClass:[NSNumber class]] ? [mentionCount integerValue] : 0;
+            [self publishChannelActivity:channel oldUnread:oldUnread oldMentions:oldMentions latestChanged:NO];
         }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [NSNotificationCenter.defaultCenter postNotificationName:@"MESSAGE ACK" 
-                                                              object:self
-                                                            userInfo:@{@"channelId": channelId}];
-        });
         return;
     } else if ([t isEqualToString:TYPING_START]) {
         NSString *channelID = [d objectForKey:@"channel_id"];
@@ -4801,32 +5372,24 @@ typedef struct {
             return;
         }
         NSArray *unreads = [d objectForKey:@"channel_unread_updates"];
-        NSMutableArray *changedChannelIDs = [NSMutableArray array];
+        if (![unreads isKindOfClass:[NSArray class]]) return;
         for (NSDictionary *unread in unreads) {
-            NSString *channelId = [unread objectForKey:@"id"];
-            DCChannel *channel  = [self.channels objectForKey:channelId];
-            if (channel) {
-                id lastMessageID = [unread objectForKey:@"last_message_id"];
-                channel.lastMessageId = [lastMessageID isKindOfClass:[NSString class]]
-                    ? lastMessageID : nil;
-                [channel checkIfRead];
-                if (channelId.length) [changedChannelIDs addObject:channelId];
-            }
-        }
-
-        // CHANNEL_UNREAD_UPDATE used to mutate the model silently. During a cold
-        // RESUME that meant replay could be correct internally while the already-
-        // visible menu continued showing stale channel/read formatting. Reuse the
-        // lightweight MESSAGE ACK notification path so only affected rows refresh.
-        if (changedChannelIDs.count) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                for (NSString *channelId in changedChannelIDs) {
-                    [NSNotificationCenter.defaultCenter
-                        postNotificationName:@"MESSAGE ACK"
-                                      object:self
-                                    userInfo:@{ @"channelId" : channelId }];
-                }
-            });
+            if (![unread isKindOfClass:[NSDictionary class]]) continue;
+            NSString *channelID = [unread objectForKey:@"id"];
+            if (![channelID isKindOfClass:[NSString class]]) continue;
+            DCChannel *channel = [self.channels objectForKey:channelID];
+            id lastMessageID = [unread objectForKey:@"last_message_id"];
+            if (!channel || (![lastMessageID isKindOfClass:[NSString class]] && lastMessageID != [NSNull null])) continue;
+            BOOL oldUnread = channel.unread;
+            NSInteger oldMentions = channel.mentionCount;
+            BOOL latestChanged = DCCompareMessageIDs(lastMessageID, channel.lastMessageId) != NSOrderedSame;
+            if (!channel.lastGatewayActivityMessageID)
+                channel.lastGatewayActivityMessageID = [channel.lastMessageId isKindOfClass:[NSString class]]
+                    ? channel.lastMessageId : @"";
+            // Unlike a retrieved message, this is an authoritative channel update and may
+            // lower the latest ID after a deletion.
+            channel.lastMessageId = [lastMessageID isKindOfClass:[NSString class]] ? lastMessageID : nil;
+            [self publishChannelActivity:channel oldUnread:oldUnread oldMentions:oldMentions latestChanged:latestChanged];
         }
     } else if ([t isEqualToString:GUILD_MEMBER_LIST_UPDATE]) {
         [self handleGuildMemberListUpdateWithData:d];
@@ -4887,6 +5450,8 @@ typedef struct {
 
 - (void)handleBackgroundEntry {
     self.applicationSuspended = YES;
+    [self cancelForegroundProbe];
+    self.foregroundFastReconnect = NO;
 
     /*
      * Invalidate any delayed reconnect block. It will check this
@@ -4904,69 +5469,82 @@ typedef struct {
     DBGLOG(@"[Background] Heartbeat and reconnect work suspended");
 }
 
+- (BOOL)isCurrentGatewaySocket:(WSWebSocket *)socket {
+    return socket && self.websocket == socket;
+}
+
+- (BOOL)acceptGatewayDispatch:(NSDictionary *)response socket:(WSWebSocket *)socket {
+    // Accept the cursor and socket identity together. Accepted work finishes on
+    // the ordered Gateway queue before any replacement session can commit.
+    pthread_mutex_lock(&DCGatewayCursorLock);
+    BOOL accepted = self.gatewayDispatchesAllowed && [self isCurrentGatewaySocket:socket];
+    if (accepted) self.sequenceNumber = [[response objectForKey:@"s"] integerValue];
+    pthread_mutex_unlock(&DCGatewayCursorLock);
+    return accepted;
+}
+
+- (void)retireGatewaySocket {
+    pthread_mutex_lock(&DCGatewayCursorLock);
+    self.gatewayDispatchesAllowed = NO;
+    WSWebSocket *oldSocket = self.websocket;
+    self.websocket = nil;
+    pthread_mutex_unlock(&DCGatewayCursorLock);
+    if (oldSocket) {
+        [oldSocket close];
+        [self resetInflateStream];
+    }
+}
+
+- (void)cancelForegroundProbe {
+    self.foregroundProbeGeneration++;
+    self.foregroundProbeSocket = nil;
+}
+
+- (void)finishForegroundProbeForSocket:(WSWebSocket *)socket {
+    if (self.applicationSuspended || self.foregroundProbeSocket != socket ||
+        ![self isCurrentGatewaySocket:socket]) return;
+
+    DCPerfLog(@"RecoveryPerf", @"foreground probe acknowledged after %.3fs", DCPerfNow() - self.foregroundProbeStarted);
+    [self cancelForegroundProbe];
+    self.foregroundFastReconnect = NO;
+    [self restartHeartbeatTimerAfterProbe];
+    DBGLOG(@"[Foreground] Existing connection is healthy");
+    [NSNotificationCenter.defaultCenter postNotificationName:@"CONNECTION_RESTORED" object:nil];
+}
+
 - (void)handleForegroundEntry {
+    DCPerfLog(@"RecoveryPerf", @"gateway foreground entry");
     self.applicationSuspended = NO;
+    [self cancelForegroundProbe];
+    self.foregroundFastReconnect = YES;
 
-    BOOL definitelyNeedsReconnect =
-        self.reconnectPendingAfterForeground ||
-        !self.websocket ||
-        !self.didAuthenticate;
-
+    BOOL definitelyNeedsReconnect = self.reconnectPendingAfterForeground ||
+        !self.websocket || !self.didAuthenticate;
     self.reconnectPendingAfterForeground = NO;
-
     if (definitelyNeedsReconnect) {
-        DBGLOG(@"[Foreground] Connection unavailable — reconnecting");
+        DCPerfLog(@"RecoveryPerf", @"connection unavailable; requesting reconnect");
         [self reconnect];
         return;
     }
 
-    /*
-     * Do not call sendHeartbeat: here. That method contains the normal
-     * periodic missing-ACK watchdog and may reconnect based on stale
-     * pre-suspension state.
-     */
-    NSDate *probeTime = [NSDate date];
+    WSWebSocket *socket = self.websocket;
+    __weak WSWebSocket *probeSocket = socket;
+    NSUInteger generation = self.foregroundProbeGeneration;
+    self.foregroundProbeSocket = socket;
+    self.foregroundProbeStarted = DCPerfNow();
     self.gotHeartbeat = NO;
+    DCPerfLog(@"RecoveryPerf", @"foreground heartbeat probe sent; timeout 5.0s");
+    [self sendJSON:@{ @"op" : @(DCGatewayOpCodeHeartbeat), @"d" : @(self.sequenceNumber) }];
 
-    DBGLOG(@"[Foreground] Sending direct probe heartbeat");
-
-    [self sendJSON:@{
-        @"op" : @(DCGatewayOpCodeHeartbeat),
-        @"d"  : @(self.sequenceNumber)
-    }];
-
-    dispatch_after(
-        dispatch_time(DISPATCH_TIME_NOW,
-                      (int64_t)(5.0 * NSEC_PER_SEC)),
-        dispatch_get_main_queue(),
-        ^{
-            /*
-             * User may have backgrounded the app again while the
-             * probe was outstanding.
-             */
-            if (self.applicationSuspended) {
-                return;
-            }
-
-            BOOL ackReceived =
-                self.lastHeartbeatAckDate &&
-                [self.lastHeartbeatAckDate
-                    timeIntervalSinceDate:probeTime] > 0.0;
-
-            if (!ackReceived) {
-                DBGLOG(@"[Foreground] Probe timed out — reconnecting");
-                [self reconnect];
-                return;
-            }
-
-            DBGLOG(@"[Foreground] Existing connection is healthy");
-
-            [self restartHeartbeatTimerAfterProbe];
-
-            [NSNotificationCenter.defaultCenter
-                postNotificationName:@"CONNECTION_RESTORED"
-                              object:nil];
-        });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        WSWebSocket *currentProbeSocket = probeSocket;
+        if (generation != self.foregroundProbeGeneration || self.applicationSuspended ||
+            ![self isCurrentGatewaySocket:currentProbeSocket]) return;
+        DCPerfLog(@"RecoveryPerf", @"foreground probe timed out after %.3fs", DCPerfNow() - self.foregroundProbeStarted);
+        [self cancelForegroundProbe];
+        [self reconnectForSocket:currentProbeSocket immediate:NO minimumDelay:0.0];
+    });
 }
 
 #pragma mark - Persistent Gateway checkpoint
@@ -4982,7 +5560,7 @@ typedef struct {
 
     NSDictionary *checkpoint =
         [[DCCacheManager sharedInstance] loadGatewayCheckpoint];
-    if (!checkpoint) return NO;
+    if (!checkpoint || ![checkpoint isEqual:self.coldResumeCheckpoint]) return NO;
 
     NSString *userID = [checkpoint objectForKey:@"userID"];
     if (![userID isEqualToString:self.currentUserInfo.id]) {
@@ -5010,6 +5588,7 @@ typedef struct {
         return NO;
     }
 
+    self.livePresenceUserIDs = [NSMutableSet set];
     self.sessionId = sessionID;
     self.resumeGatewayURL = resumeURL;
     self.sequenceNumber = sequence;
@@ -5020,64 +5599,159 @@ typedef struct {
 }
 
 - (void)persistDurableGatewayStateWithCompletion:(void (^)(BOOL success))completion {
-    void (^finish)(BOOL) = ^(BOOL success) {
-        if (completion) {
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(success); });
-        }
-    };
-
     if (!gatewayEventQueue) {
-        finish(NO);
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
         return;
     }
 
-    /*
-     * Enqueue behind every Gateway dispatch already received. New events that
-     * arrive after this block are intentionally excluded and will have sequence
-     * numbers greater than the checkpoint. That is exactly the boundary RESUME
-     * needs after a crash or process kill.
-     */
+    DCCacheManager *cache = [DCCacheManager sharedInstance];
+    NSUInteger generation = [cache gatewayCheckpointGeneration];
+    NSString *session = [self.sessionId copy];
     dispatch_async(gatewayEventQueue, ^{
-        if (!self.didAuthenticate || self.guilds.count == 0 ||
-            self.currentUserInfo.id.length == 0 ||
-            self.sequenceNumber <= 0 || self.sessionId.length == 0 ||
-            self.resumeGatewayURL.length == 0) {
-            finish(NO);
-            return;
+        [self captureDurableGatewayStateForSession:session generation:generation completion:completion];
+    });
+}
+
+// Keep at most one full snapshot in flight. A newer request captures the latest
+// state after that write finishes instead of retaining another entire graph.
+- (void)captureDurableGatewayStateForSession:(NSString *)session
+                                   generation:(NSUInteger)generation
+                                   completion:(void (^)(BOOL success))completion {
+    DCCacheManager *cache = [DCCacheManager sharedInstance];
+    if (self.coldStartUserHydrationPending) {
+        DCPerfLog(@"CachePerf", @"gateway persistence deferred until cached users hydrate");
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
+        return;
+    }
+    if (generation != [cache gatewayCheckpointGeneration] ||
+        ![session isEqualToString:self.sessionId] ||
+        !self.didAuthenticate || self.guilds.count == 0 ||
+        self.currentUserInfo.id.length == 0 || self.sequenceNumber <= 0 ||
+        self.resumeGatewayURL.length == 0) {
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
+        return;
+    }
+
+    if (self.durableSaveInFlight) {
+        if (self.durableSavePending &&
+            (self.pendingDurableSaveGeneration != generation ||
+             ![self.pendingDurableSaveSession isEqualToString:session])) {
+            NSArray *obsolete = [self.pendingDurableSaveCompletions copy];
+            [self.pendingDurableSaveCompletions removeAllObjects];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                for (void (^callback)(BOOL) in obsolete) callback(NO);
+            });
         }
+        self.durableSavePending = YES;
+        self.pendingDurableSaveGeneration = generation;
+        self.pendingDurableSaveSession = session;
+        if (completion) {
+            if (!self.pendingDurableSaveCompletions)
+                self.pendingDurableSaveCompletions = [NSMutableArray array];
+            [self.pendingDurableSaveCompletions addObject:[completion copy]];
+        }
+        DCPerfLog(@"CachePerf", @"gateway persistence coalesced");
+        return;
+    }
 
-        NSInteger sequence = self.sequenceNumber;
-        NSString *sessionID = [self.sessionId copy];
-        NSString *resumeURL = [self.resumeGatewayURL copy];
-        NSString *userID = [self.currentUserInfo.id copy];
-
-        DCCacheManager *cache = [DCCacheManager sharedInstance];
-
-        // Guild/channel and user-info archives are synchronous. saveUsers: is
-        // intentionally asynchronous, but it uses cacheQueue; the Gateway
-        // checkpoint write below is queued behind it on that same serial queue.
-        [cache saveGuilds:[self.guilds copy]];
-        [cache saveUserInfo:self.currentUserInfo];
-        [cache saveUsers:[self loadedUsersSnapshot]];
-
-        [cache saveGatewayCheckpointWithSessionID:sessionID
-                                        resumeURL:resumeURL
-                                         sequence:sequence
-                                           userID:userID
-                                       completion:^(BOOL success) {
+    self.durableSaveInFlight = YES;
+    NSInteger sequence = self.sequenceNumber;
+    NSString *resumeURL = [self.resumeGatewayURL copy];
+    @autoreleasepool {
+        [cache saveGatewayStateWithGuilds:[self.guilds copy]
+                                 userInfo:self.currentUserInfo
+                                    users:[self loadedUsersSnapshot]
+                                sessionID:session
+                                resumeURL:resumeURL
+                                 sequence:sequence
+                               generation:generation
+                               completion:^(BOOL success) {
+            success = success && generation == [cache gatewayCheckpointGeneration] &&
+                [session isEqualToString:self.sessionId];
             if (success) {
                 self.persistedSequenceNumber = sequence;
-                DBGLOG(@"[GatewayCheckpoint] Durable through sequence %li",
-                       (long)sequence);
+                DBGLOG(@"[GatewayCheckpoint] Durable through sequence %li", (long)sequence);
             }
             if (completion) completion(success);
+
+            dispatch_async(gatewayEventQueue, ^{
+                self.durableSaveInFlight = NO;
+                if (!self.durableSavePending) return;
+                NSString *pendingSession = self.pendingDurableSaveSession;
+                NSUInteger pendingGeneration = self.pendingDurableSaveGeneration;
+                NSArray *callbacks = [self.pendingDurableSaveCompletions copy];
+                self.durableSavePending = NO;
+                self.pendingDurableSaveSession = nil;
+                self.pendingDurableSaveCompletions = nil;
+                [self captureDurableGatewayStateForSession:pendingSession
+                                               generation:pendingGeneration
+                                               completion:^(BOOL saved) {
+                    for (void (^callback)(BOOL) in callbacks) callback(saved);
+                }];
+            });
         }];
-    });
+    }
 }
 
 #pragma mark - WebSocket Handlers
 
+- (BOOL)isColdResumePending {
+    return self.coldResumeCheckpoint != nil;
+}
+
+- (void)completeColdResumeValidation {
+    if (!self.coldResumeCheckpoint || self.coldStartCachePending || self.coldStartUserHydrationPending) return;
+    BOOL restored = [self restorePersistedGatewaySessionIfPossible];
+    self.coldResumeCheckpoint = nil;
+    DCPerfLog(@"RecoveryPerf", @"cold RESUME baseline validation success=%d", restored);
+    NSDictionary *hello = self.coldStartHello;
+    WSWebSocket *socket = self.coldStartHelloSocket;
+    self.coldStartHello = nil;
+    self.coldStartHelloSocket = nil;
+    if (hello && [self isCurrentGatewaySocket:socket])
+        [self handleHelloWithData:hello socket:socket identifiedEarly:NO];
+}
+
+- (void)beginColdStartConnection {
+    NSAssert([NSThread isMainThread], @"Cold startup must run on main");
+    if (!self.token.length || self.websocket) return;
+    NSDictionary *checkpoint = [[DCCacheManager sharedInstance] loadGatewayCheckpoint];
+    NSDate *savedAt = [checkpoint objectForKey:@"savedAt"];
+    NSTimeInterval age = [savedAt isKindOfClass:[NSDate class]] ? -[savedAt timeIntervalSinceNow] : -1;
+    NSURL *resumeURL = [NSURL URLWithString:[checkpoint objectForKey:@"resumeURL"] ?: @""];
+    if (checkpoint && age >= 0 && age <= 90 && [resumeURL.scheme isEqualToString:@"wss"] && resumeURL.host.length) {
+        self.coldResumeCheckpoint = checkpoint;
+    }
+    DCPerfLog(@"RecoveryPerf", @"cold checkpoint candidate=%d age=%.1fs", self.coldResumeCheckpoint != nil, age);
+    self.coldStartCachePending = YES;
+    self.coldStartModelBarrier = [[NSConditionLock alloc] initWithCondition:0];
+    self.coldStartUserHydrationPending = YES;
+    [self startCommunicator];
+}
+
+- (void)finishColdStartConnection {
+    NSAssert([NSThread isMainThread], @"Cold startup must run on main");
+    self.coldStartCachePending = NO;
+    NSConditionLock *barrier = self.coldStartModelBarrier;
+    self.coldStartModelBarrier = nil;
+    [barrier lock];
+    [barrier unlockWithCondition:1];
+    DCPerfLog(@"LaunchPerf", @"cached baseline installed; Gateway model barrier released");
+    if (self.coldResumeCheckpoint) {
+        [self completeColdResumeValidation];
+        return;
+    }
+    NSDictionary *hello = self.coldStartHello;
+    WSWebSocket *socket = self.coldStartHelloSocket;
+    self.coldStartHello = nil;
+    self.coldStartHelloSocket = nil;
+    if (hello && [self isCurrentGatewaySocket:socket]) {
+        [self handleHelloWithData:hello socket:socket identifiedEarly:NO];
+    }
+}
+
 - (void)startCommunicator {
+    DCPerfLog(@"RecoveryPerf", @"startCommunicator entry");
     DBGLOG(@"Starting communicator!");
 
     if (self.token == nil) {
@@ -5113,7 +5787,8 @@ typedef struct {
     BOOL hasResumableSession =
         self.sequenceNumber != 0 && [self.sessionId length] > 0;
 
-    NSString *gatewayBaseURL = self.gatewayURL;
+    BOOL pendingColdResume = self.coldResumeCheckpoint != nil;
+    NSString *gatewayBaseURL = pendingColdResume ? [self.coldResumeCheckpoint objectForKey:@"resumeURL"] : self.gatewayURL;
     if (hasResumableSession && [self.resumeGatewayURL length] > 0) {
         gatewayBaseURL = self.resumeGatewayURL;
     }
@@ -5130,65 +5805,74 @@ typedef struct {
         DBGLOG(@"Opening primary gateway: %@", connectionURLString);
     }
 
-    BOOL socketAttemptingResume = hasResumableSession;
+    BOOL socketAttemptingResume = hasResumableSession || pendingColdResume;
     BOOL socketAttemptingColdResume =
         socketAttemptingResume && !self.hasImportedReadStateThisProcess;
 
+    NSConditionLock *coldStartBarrier = self.coldStartModelBarrier;
+    __block NSString *coldIdentifyText = nil;
+    NSProcessInfo *process = [NSProcessInfo processInfo];
+    // Avoid overlapping the full READY allocation with cache decoding on low-memory devices.
+    BOOL canOverlapIdentify = process.physicalMemory >= 768ULL * 1024ULL * 1024ULL &&
+        [process respondsToSelector:@selector(processorCount)] && process.processorCount > 1;
+    if (coldStartBarrier && canOverlapIdentify && !hasResumableSession && !pendingColdResume && self.nextIdentifyTime <= DCPerfNow()) {
+        // Prepare UIKit-derived properties on main, before starting the transport.
+        NSData *identifyData = [NSJSONSerialization dataWithJSONObject:[self identifyPayload]
+                                                               options:0 error:NULL];
+        if (identifyData) {
+            coldIdentifyText = [[NSString alloc] initWithData:identifyData encoding:NSUTF8StringEncoding];
+        }
+        if (coldIdentifyText.length) {
+            [[DCCacheManager sharedInstance] invalidateGatewayCheckpoint];
+            self.livePresenceUserIDs = [NSMutableSet set];
+        }
+    }
+    __block BOOL coldIdentifySent = NO; // Socket callback queue only.
+    __block BOOL coldBaselineChecked = NO; // Ordered Gateway queue only.
     WSWebSocket *thisSocket = [[WSWebSocket alloc] initWithURL:websocketUrl protocols:nil];
     __weak WSWebSocket *weakSocket = thisSocket;
+    pthread_mutex_lock(&DCGatewayCursorLock);
     self.websocket = thisSocket;
+    self.gatewayDispatchesAllowed = YES;
+    pthread_mutex_unlock(&DCGatewayCursorLock);
 
-    self.websocket.closeCallback = ^(NSUInteger statusCode, NSString *message) {
-        // If this socket has already been replaced, ignore the callback entirely
-        if (!weakSocket || weakSelf.websocket != weakSocket) {
-            DBGLOG(@"Stale closeCallback ignored (socket already replaced)");
-            return;
-        }
-        DBGLOG(@"Websocket closed with status code %lu and message: %@", (unsigned long)statusCode, message);
-        if (statusCode == 1000) {
-            // Ignore locally initiated closes.
-            return;
-        } else if (statusCode == 2) {
-            // kCFErrorDomainCFNetwork error 2 => DNS failure, likely not connected to the internet
-            DBGLOG(@"DNS failure, likely not connected to the internet");
-            [weakSelf reconnect];
-        } else if (statusCode == 4004) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [weakSelf performLogout];
-            });
-        } else {
-            BOOL resumeRejectedBeforeAuthentication =
-                statusCode == 4003 &&
-                socketAttemptingResume &&
-                !weakSelf.didAuthenticate;
-            BOOL sessionCannotResume =
-                statusCode == 4007 || statusCode == 4009;
-
-            if (resumeRejectedBeforeAuthentication || sessionCannotResume) {
-                DBGLOG(@"[GatewayResume] Hard resume rejection %lu (cold=%@, seq=%li); clearing checkpoint before reconnect",
-                       (unsigned long)statusCode,
-                       socketAttemptingColdResume ? @"YES" : @"NO",
-                       (long)weakSelf.sequenceNumber);
-
-                weakSelf.sequenceNumber = 0;
-                weakSelf.persistedSequenceNumber = 0;
-                weakSelf.sessionId = nil;
-                weakSelf.resumeGatewayURL = nil;
-                [[DCCacheManager sharedInstance] invalidateGatewayCheckpoint];
+    thisSocket.closeCallback = ^(NSUInteger statusCode, NSString *message) {
+        WSWebSocket *socket = weakSocket;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            DCServerCommunicator *communicator = weakSelf;
+            if (![communicator isCurrentGatewaySocket:socket]) {
+                DBGLOG(@"Stale closeCallback ignored (socket already replaced)");
+                return;
             }
-
-            // Preserve normal reconnect pacing. With the resume checkpoint cleared,
-            // the next HELLO proceeds through IDENTIFY.
-            [weakSelf reconnect];
-        }
+            DBGLOG(@"Websocket closed with status code %lu and message: %@", (unsigned long)statusCode, message);
+            if (statusCode == 4004) {
+                [communicator performLogout];
+                return;
+            }
+            BOOL hardRejection = (statusCode == 4003 && socketAttemptingResume && !communicator.didAuthenticate) ||
+                statusCode == 4007 || statusCode == 4009;
+            if (hardRejection) {
+                DBGLOG(@"[GatewayResume] Hard resume rejection %lu (cold=%@)",
+                       (unsigned long)statusCode, socketAttemptingColdResume ? @"YES" : @"NO");
+                [communicator clearGatewaySession];
+            }
+            [communicator reconnectForSocket:socket immediate:hardRejection && socketAttemptingResume minimumDelay:0.0];
+        });
     };
     thisSocket.dataCallback = ^(NSData *data) {
         if (!weakSocket || weakSelf.websocket != weakSocket) {
             DBGLOG(@"Ignoring data from stale WebSocket");
             return;
         }
+        DCServerCommunicator *communicator = weakSelf;
+        [communicator.inflateLock lock];
+        if (![communicator isCurrentGatewaySocket:weakSocket]) {
+            [communicator.inflateLock unlock];
+            return;
+        }
         CFAbsoluteTime inflateStarted = CFAbsoluteTimeGetCurrent();
-        NSData *responseData = [weakSelf inflateGatewayData:data];
+        NSData *responseData = [communicator inflateGatewayData:data];
+        [communicator.inflateLock unlock];
         if (!responseData) return; // incomplete message, waiting for more frames
         if (!weakSocket || weakSelf.websocket != weakSocket) {
             DBGLOG(@"Discarding inflated data from stale WebSocket");
@@ -5206,10 +5890,32 @@ typedef struct {
             DBGLOG(@"[GatewayJSON] Parse failed: %@", jsonError);
             return;
         }
+        if (![communicator isCurrentGatewaySocket:weakSocket]) {
+            DCPerfLog(@"RecoveryPerf", @"discarded parsed data from replaced socket");
+            return;
+        }
         if (![parsedGatewayObject isKindOfClass:[NSDictionary class]]) return;
         NSDictionary *parsedJsonResponse = (NSDictionary *)parsedGatewayObject;
         int op          = [[parsedJsonResponse objectForKey:@"op"] integerValue];
+        if (op == DCGatewayOpCodeHello)
+            DCPerfLog(@"RecoveryPerf", @"HELLO decoded on socket callback queue");
         NSDictionary *d = [parsedJsonResponse objectForKey:@"d"];
+        BOOL identifiedEarly = NO;
+        if (op == DCGatewayOpCodeHello && coldIdentifySent) return;
+        if (op == DCGatewayOpCodeHello && coldIdentifyText.length) {
+            WSWebSocket *socket = weakSocket;
+            pthread_mutex_lock(&DCGatewayCursorLock);
+            if ([communicator isCurrentGatewaySocket:socket] && communicator.gatewayDispatchesAllowed) {
+                communicator.nextIdentifyTime = DCPerfNow() + 5.0;
+                // sendText schedules the write on the WebSocket's own thread.
+                [socket sendText:coldIdentifyText];
+                coldIdentifySent = YES;
+                coldIdentifyText = nil;
+                identifiedEarly = YES;
+            }
+            pthread_mutex_unlock(&DCGatewayCursorLock);
+            if (identifiedEarly) DCPerfLog(@"RecoveryPerf", @"IDENTIFY send requested on socket callback queue (cold start)");
+        }
         id gatewayEventTypeValue = [parsedJsonResponse objectForKey:@"t"];
         NSString *gatewayEventType =
             [gatewayEventTypeValue isKindOfClass:[NSString class]]
@@ -5222,18 +5928,45 @@ typedef struct {
                    (unsigned long)responseData.length);
         }
 
-        BOOL mutatesGatewayState =
-            (op == DCGatewayOpCodeDispatch ||
-             op == DCGatewayOpCodeReconnect ||
-             op == DCGatewayOpCodeInvalidSession);
-        dispatch_queue_t eventQueue =
-            (mutatesGatewayState && gatewayEventQueue)
-                ? gatewayEventQueue
-                : dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+        BOOL traceDispatch = [gatewayEventType isEqualToString:@"READY"] ||
+            [gatewayEventType isEqualToString:@"RESUMED"] ||
+            [gatewayEventType isEqualToString:MESSAGE_CREATE] ||
+            [gatewayEventType isEqualToString:MESSAGE_ACK] ||
+            [gatewayEventType isEqualToString:CHANNEL_CREATE] ||
+            [gatewayEventType isEqualToString:CHANNEL_UNREAD_UPDATE];
+        BOOL traceHandshake = [gatewayEventType isEqualToString:@"READY"] ||
+            [gatewayEventType isEqualToString:@"RESUMED"];
+        CFTimeInterval eventQueuedAt = traceDispatch ? DCPerfNow() : 0;
+        if (traceHandshake) {
+            DCPerfLog(@"RecoveryPerf", @"%@ decoded (inflate %.3fs, JSON %.3fs, %lu bytes)",
+                      gatewayEventType, inflateFinished - inflateStarted,
+                      parseFinished - inflateFinished, (unsigned long)responseData.length);
+        }
+        dispatch_queue_t eventQueue = op == DCGatewayOpCodeDispatch
+            ? gatewayEventQueue : dispatch_get_main_queue();
         dispatch_async(eventQueue, ^{
+            WSWebSocket *socket = weakSocket;
+            if (![weakSelf isCurrentGatewaySocket:socket]) {
+                if (traceDispatch) DCPerfLog(@"RecoveryPerf", @"discarded queued %@ from replaced socket", gatewayEventType);
+                return;
+            }
+            if (op == DCGatewayOpCodeDispatch && coldStartBarrier && !coldBaselineChecked) {
+                CFTimeInterval started = DCPerfNow();
+                [coldStartBarrier lockWhenCondition:1];
+                [coldStartBarrier unlockWithCondition:1];
+                coldBaselineChecked = YES;
+                DCPerfLog(@"RecoveryPerf", @"cold-start dispatch barrier wait %.3fs", DCPerfNow() - started);
+                if (![weakSelf isCurrentGatewaySocket:socket]) return;
+            }
+            if (traceDispatch) {
+                CFTimeInterval queueDelay = DCPerfNow() - eventQueuedAt;
+                if (traceHandshake || queueDelay >= 0.100) {
+                    DCPerfLog(@"RecoveryPerf", @"%@ handler entered (queue wait %.3fs)", gatewayEventType, queueDelay);
+                }
+            }
             switch (op) {
                 case DCGatewayOpCodeHello: {
-                    [weakSelf handleHelloWithData:d];
+                    [weakSelf handleHelloWithData:d socket:socket identifiedEarly:identifiedEarly];
                     break;
                 }
                 case DCGatewayOpCodeDispatch: {
@@ -5245,11 +5978,12 @@ typedef struct {
                      * sequence ordering on Discord::Gateway::State, but commit the
                      * actual model mutation on main so UITableView can never fast-
                      * enumerate a collection while READY/CHANNEL/GUILD reconciliation
-                     * changes it.  Message/presence traffic stays on the Gateway queue
-                     * so the hot path does not inherit READY's main-thread cost.
+                     * changes it. Channel activity shares main-thread ownership with
+                     * REST activity and read-state updates; presence remains off-main.
                      */
                     BOOL requiresMainModelCommit =
                         [eventType isEqualToString:@"READY"] ||
+                        [eventType isEqualToString:RESUMED] ||
                         [eventType isEqualToString:@"USER_SETTINGS_PROTO_UPDATE"] ||
                         [eventType isEqualToString:GUILD_MEMBER_UPDATE] ||
                         [eventType isEqualToString:GUILD_CREATE] ||
@@ -5262,6 +5996,9 @@ typedef struct {
                         [eventType isEqualToString:THREAD_CREATE] ||
                         [eventType isEqualToString:THREAD_UPDATE] ||
                         [eventType isEqualToString:THREAD_DELETE] ||
+                        [eventType isEqualToString:MESSAGE_CREATE] ||
+                        [eventType isEqualToString:MESSAGE_ACK] ||
+                        [eventType isEqualToString:CHANNEL_UNREAD_UPDATE] ||
                         [eventType isEqualToString:CHANNEL_CREATE] ||
                         [eventType isEqualToString:CHANNEL_UPDATE] ||
                         [eventType isEqualToString:CHANNEL_DELETE] ||
@@ -5269,14 +6006,39 @@ typedef struct {
                         [eventType isEqualToString:@"GUILD_MEMBERS_CHUNK"];
 
                     if ([eventType isEqualToString:@"READY"]) {
+                        __block BOOL acceptedEarlyReady = NO;
+                        __block NSDictionary *earlyActivity = nil;
+                        __block NSDictionary *cachedOverwrites = nil;
+                        dispatch_sync(dispatch_get_main_queue(), ^{
+                            DCServerCommunicator *communicator = weakSelf;
+                            if (![communicator acceptGatewayDispatch:parsedJsonResponse socket:socket]) return;
+                            communicator.readyCommitInProgress = YES;
+                            communicator.readyReadStateAvailable = NO;
+                            communicator.didAuthenticate = NO;
+                            acceptedEarlyReady = YES;
+                            earlyActivity = [communicator publishEarlyReadyActivity:d];
+                            CFAbsoluteTime snapshotStarted = CFAbsoluteTimeGetCurrent();
+                            NSMutableDictionary *snapshot = [NSMutableDictionary dictionary];
+                            for (DCGuild *guild in communicator.guilds) {
+                                for (DCChannel *channel in [guild channelsSnapshot]) {
+                                    NSData *packed = [channel packedOverwriteSnapshot];
+                                    if (packed && channel.snowflake.length)
+                                        [snapshot setObject:packed forKey:channel.snowflake];
+                                }
+                            }
+                            cachedOverwrites = snapshot;
+                            DBGLOG(@"[GatewayPerf] READY overwrite snapshot %lu channels %.3fs",
+                                   (unsigned long)snapshot.count, CFAbsoluteTimeGetCurrent() - snapshotStarted);
+                        });
+                        if (!acceptedEarlyReady || ![weakSelf isCurrentGatewaySocket:socket]) break;
                         // READY preparation is pure JSON-derived work. Compute
                         // permission results and final channel order here on the
                         // ordered Gateway queue, then keep only live-object mutation
                         // in main-thread commits.
-                        weakSelf.sequenceNumber = [[parsedJsonResponse objectForKey:@"s"] integerValue];
                         CFAbsoluteTime prepareStarted = CFAbsoluteTimeGetCurrent();
-                        NSDictionary *preparedHints = [weakSelf prepareReadyCommitHints:d];
+                        NSDictionary *preparedHints = [weakSelf prepareReadyCommitHints:d cachedOverwrites:cachedOverwrites];
                         CFTimeInterval prepareElapsed = CFAbsoluteTimeGetCurrent() - prepareStarted;
+                        DCPerfLog(@"RecoveryPerf", @"READY preparation finished (%.3fs)", prepareElapsed);
                         DBGLOG(@"[GatewayPerf] READY off-main prepare %.3fs", prepareElapsed);
                         CFAbsoluteTime commitQueuedAt = CFAbsoluteTimeGetCurrent();
                         __block CFAbsoluteTime commitBeganAt = commitQueuedAt;
@@ -5285,17 +6047,25 @@ typedef struct {
                         dispatch_async(dispatch_get_main_queue(), ^{
                             commitBeganAt = CFAbsoluteTimeGetCurrent();
                             DCServerCommunicator *communicator = weakSelf;
-                            if (!communicator) {
+                            if (![communicator acceptGatewayDispatch:parsedJsonResponse socket:socket]) {
+                                DCPerfLog(@"RecoveryPerf", @"discarded prepared READY from replaced socket");
                                 dispatch_semaphore_signal(finished);
                                 return;
                             }
                             [communicator handleReadyWithData:d preparedHints:preparedHints
+                                                earlyActivity:earlyActivity
                                                 completion:^(CFTimeInterval activeTime) {
                                 activeMainTime = activeTime;
                                 dispatch_semaphore_signal(finished);
                             }];
                         });
                         dispatch_semaphore_wait(finished, DISPATCH_TIME_FOREVER);
+                        if ([weakSelf isCurrentGatewaySocket:socket]) {
+                            DCPerfLog(@"RecoveryPerf", @"READY commit finished (main wait %.3fs, active %.3fs, commit total %.3fs)",
+                                      commitBeganAt - commitQueuedAt, activeMainTime, CFAbsoluteTimeGetCurrent() - commitQueuedAt);
+                        } else {
+                            DCPerfLog(@"RecoveryPerf", @"READY commit abandoned (connection replaced)");
+                        }
                         DBGLOG(@"[GatewayPerf] READY staged main wait %.3fs active %.3fs total %.3fs",
                                commitBeganAt - commitQueuedAt,
                                activeMainTime,
@@ -5306,7 +6076,8 @@ typedef struct {
                         __block CFAbsoluteTime mainCommitFinished = mainCommitStarted;
                         dispatch_sync(dispatch_get_main_queue(), ^{
                             mainCommitEntered = CFAbsoluteTimeGetCurrent();
-                            [weakSelf handleDispatchWithResponse:parsedJsonResponse];
+                            if ([weakSelf acceptGatewayDispatch:parsedJsonResponse socket:socket])
+                                [weakSelf handleDispatchWithResponse:parsedJsonResponse];
                             mainCommitFinished = CFAbsoluteTimeGetCurrent();
                         });
                         CFTimeInterval mainCommitElapsed =
@@ -5318,7 +6089,7 @@ typedef struct {
                                    mainCommitFinished - mainCommitEntered,
                                    mainCommitElapsed);
                         }
-                    } else {
+                    } else if ([weakSelf acceptGatewayDispatch:parsedJsonResponse socket:socket]) {
                         [weakSelf handleDispatchWithResponse:parsedJsonResponse];
                     }
                     break;
@@ -5333,53 +6104,29 @@ typedef struct {
                     // fallthrough to HEARTBEAT_ACK
                 }
                 case DCGatewayOpCodeHeartbeatAck: {
-                #ifdef DEBUG
-                if (heartbeatTimer && heartbeatTimer.fireDate) {
-                    NSDate *now = [NSDate date];
-                    NSDate *previousFireDate =
-                        [heartbeatTimer.fireDate
-                            dateByAddingTimeInterval:
-                                -heartbeatTimer.timeInterval];
-
-                    DBGLOG(@"Got heartbeat ack in %f seconds!",
-                           [now timeIntervalSinceDate:previousFireDate]);
-                } else {
-                    DBGLOG(@"Got heartbeat ACK");
-                }
-                #endif
-                    weakSelf.gotHeartbeat = true;
+                    weakSelf.gotHeartbeat = YES;
                     weakSelf.lastHeartbeatAckDate = [NSDate date];
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        [UIApplication sharedApplication].networkActivityIndicatorVisible = NO;
-                    });
-                    // HEARTBEAT_ACK is a liveness signal; durable graph checkpoints happen elsewhere.
+                    DCPerfLog(@"RecoveryPerf", @"heartbeat ACK handler");
+                    [UIApplication sharedApplication].networkActivityIndicatorVisible = NO;
+                    [weakSelf finishForegroundProbeForSocket:socket];
                     break;
                 }
                 case DCGatewayOpCodeReconnect: {
                     DBGLOG(@"Got RECONNECT, reconnecting...");
-                    [weakSelf reconnect];
+                    [weakSelf reconnectForSocket:socket immediate:weakSelf.didAuthenticate minimumDelay:0.0];
                     break;
                 }
                 case DCGatewayOpCodeInvalidSession: {
-                    if ([(NSNumber *)d boolValue]) {
-                        // Session is resumable — Discord says wait 1-5s before retrying
-                        DBGLOG(@"INVALID_SESSION: resumable, retrying in 2s...");
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
-                                       dispatch_get_main_queue(), ^{
-                            [weakSelf reconnect];
-                        });
-                    } else {
-                        // Hard invalidation — drop session state and do a clean identify
-                        DBGLOG(@"INVALID_SESSION: invalidated, clearing session and reconnecting...");
-                        weakSelf.sequenceNumber  = 0;
-                        weakSelf.persistedSequenceNumber = 0;
-                        weakSelf.sessionId       = nil;
-                        weakSelf.resumeGatewayURL = nil;
-                        [[DCCacheManager sharedInstance] invalidateGatewayCheckpoint];
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                            [weakSelf reconnect];
-                        });
+                    BOOL resumable = [d respondsToSelector:@selector(boolValue)] && [(NSNumber *)d boolValue];
+                    DCPerfLog(@"RecoveryPerf", @"INVALID_SESSION (resumable=%d)", resumable);
+                    if (!resumable) {
+                        CFTimeInterval invalidationStarted = DCPerfNow();
+                        [weakSelf clearGatewaySession];
+                        DCPerfLog(@"RecoveryPerf", @"invalid session checkpoint invalidated (%.3fs)", DCPerfNow() - invalidationStarted);
                     }
+                    // Retire the rejected socket now; the retry delay belongs to its replacement.
+                    NSTimeInterval retryDelay = 1.0 + arc4random_uniform(4001) / 1000.0;
+                    [weakSelf reconnectForSocket:socket immediate:!resumable && socketAttemptingResume minimumDelay:retryDelay];
                     break;
                 }
                 default: {
@@ -5390,7 +6137,9 @@ typedef struct {
         });
     };
 
+    DCPerfLog(@"RecoveryPerf", @"WebSocket open requested (resume candidate=%d)", (hasResumableSession || pendingColdResume));
     [self.websocket open];
+    DCPerfLog(@"RecoveryPerf", @"WebSocket open call returned");
 }
 
 - (void)alertView:(UIAlertView *)alertView clickedButtonAtIndex:(NSInteger)buttonIndex {
@@ -5409,102 +6158,110 @@ typedef struct {
     }
 }
 
+- (void)clearGatewaySession {
+    self.coldResumeCheckpoint = nil;
+    pthread_mutex_lock(&DCGatewayCursorLock);
+    self.gatewayDispatchesAllowed = NO;
+    self.sequenceNumber = 0;
+    self.persistedSequenceNumber = 0;
+    self.sessionId = nil;
+    self.resumeGatewayURL = nil;
+    pthread_mutex_unlock(&DCGatewayCursorLock);
+    self.readyReadStateAvailable = NO;
+    [[DCCacheManager sharedInstance] invalidateGatewayCheckpoint];
+}
+
 - (void)refreshWithFreshReady {
+    DCPerfLog(@"RecoveryPerf", @"manual fresh READY requested");
     dispatch_async(dispatch_get_main_queue(), ^{
-        // Keep cached models visible while the replacement session authenticates.
-        // Clearing this cursor makes the next HELLO send IDENTIFY, not RESUME.
-        if (self.isReconnecting) return;
-        self.sequenceNumber = 0;
-        self.persistedSequenceNumber = 0;
-        self.sessionId = nil;
-        self.resumeGatewayURL = nil;
-        self.readyReadStateAvailable = NO;
-        [[DCCacheManager sharedInstance] invalidateGatewayCheckpoint];
-        [self reconnect];
+        if (self.isReconnecting || !self.token.length) return;
+        CFTimeInterval refreshStarted = DCPerfNow();
+        [self clearGatewaySession];
+        DCPerfLog(@"RecoveryPerf", @"manual refresh checkpoint invalidated (%.3fs)", DCPerfNow() - refreshStarted);
+        [self reconnectForSocket:nil immediate:YES minimumDelay:0.0];
     });
 }
 
 - (void)reconnect {
-    // Always marshal to main queue to serialize all reconnect logic
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (self.applicationSuspended) {
-            DBGLOG(@"Reconnect requested while suspended — deferring");
+    [self reconnectForSocket:nil immediate:NO minimumDelay:0.0];
+}
 
-            self.reconnectPendingAfterForeground = YES;
-            return;
+- (void)reconnectForSocket:(WSWebSocket *)socket immediate:(BOOL)immediate minimumDelay:(NSTimeInterval)minimumDelay {
+    CFTimeInterval reconnectRequested = DCPerfNow();
+    DCPerfLog(@"RecoveryPerf", @"reconnect requested");
+    void (^work)(void) = ^{
+        DCPerfLog(@"RecoveryPerf", @"reconnect main entry (queue wait %.3fs)", DCPerfNow() - reconnectRequested);
+        if (!self.token.length || (socket && ![self isCurrentGatewaySocket:socket])) return;
+        if (self.isReconnecting) return;
+
+        if (self.foregroundProbeSocket) {
+            DCPerfLog(@"RecoveryPerf", @"foreground probe cancelled by reconnect");
         }
-        // Reentrance guard — drop duplicate calls while one is already queued
-        if (self.isReconnecting) {
-            DBGLOG(@"Reconnect already in progress, ignoring duplicate call");
+        [self cancelForegroundProbe];
+        BOOL fast = immediate || (self.foregroundFastReconnect && self.reconnectAttempts == 0);
+        self.foregroundFastReconnect = NO;
+        self.readyCommitGeneration++;
+        if (self.readyCommitInProgress) {
+            // A partially applied READY cannot be used as a resume baseline.
+            self.readyCommitInProgress = NO;
+            self.hasImportedReadStateThisProcess = NO;
+            [self clearGatewaySession];
+        }
+        self.didAuthenticate = NO;
+        self.readyReadStateAvailable = NO;
+        NSUInteger reconnectGeneration = ++self.reconnectGeneration;
+        [self.pendingPrivateChannelLookups removeAllObjects];
+        [self stopHeartbeatTimer];
+        [self retireGatewaySocket];
+        if (minimumDelay > 0.0) {
+            self.nextReconnectNotBefore = MAX(self.nextReconnectNotBefore, DCPerfNow() + minimumDelay);
+        }
+
+        if (self.applicationSuspended) {
+            self.reconnectPendingAfterForeground = YES;
+            DBGLOG(@"Reconnect requested while suspended — deferring");
             return;
         }
         self.isReconnecting = YES;
-        self.readyCommitGeneration++;
-
-        NSUInteger reconnectGeneration = ++self.reconnectGeneration;
-
-        // Tear down existing connection cleanly
-        [heartbeatTimer invalidate];
-        heartbeatTimer = nil;
-        if (self.websocket) {
-            WSWebSocket *oldSocket = self.websocket;
-            self.websocket = nil;
-            [oldSocket close];
-            [self resetInflateStream];
-        }
 
         if (self.guilds.count > 0 && self.selectedChannel) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                [NSNotificationCenter.defaultCenter postNotificationName:@"BACKGROUND_RECONNECT"
-                                                                  object:nil];
+                if (reconnectGeneration != self.reconnectGeneration) return;
+                [NSNotificationCenter.defaultCenter postNotificationName:@"BACKGROUND_RECONNECT" object:nil];
             });
         }
 
-        // Exponential backoff: 1s, 2s, 4s, 8s, ... capped at 60s
-        NSTimeInterval backoff = MIN(pow(2.0, (double)self.reconnectAttempts), 60.0);
+        NSTimeInterval backoff = fast ? 0.0 : MIN(pow(2.0, (double)self.reconnectAttempts), 60.0);
         self.reconnectAttempts++;
-
-        // Also respect the identify cooldown if one is in effect
-        NSTimeInterval cooldownRemaining = self.cooldownTimer 
-            ? MAX(0.0, [self.cooldownTimer.fireDate timeIntervalSinceNow]) 
-            : 0.0;
-        NSTimeInterval delay = MAX(backoff, cooldownRemaining);
-
+        BOOL canResume = self.sequenceNumber > 0 && self.sessionId.length > 0;
+        NSTimeInterval cooldownRemaining = canResume ? 0.0 : MAX(0.0, self.nextIdentifyTime - DCPerfNow());
+        NSTimeInterval protocolRemaining = MAX(0.0, self.nextReconnectNotBefore - DCPerfNow());
+        NSTimeInterval delay = MAX(protocolRemaining, MAX(backoff, cooldownRemaining));
+        DCPerfLog(@"RecoveryPerf", @"reconnect scheduled (delay %.3fs, backoff %.3fs, cooldown %.3fs, minimum %.3fs)",
+                  delay, backoff, cooldownRemaining, protocolRemaining);
         DBGLOG(@"Reconnecting in %.1f seconds (attempt %ld)", delay, (long)self.reconnectAttempts);
-        NSString *bannerTitle = (self.guilds.count > 0 && self.selectedChannel)
-            ? @"Refreshing..."
-            : @"Reconnecting...";
-        [[DCConnectionPopup sharedPopup] showWithTitle:bannerTitle];
+        [[DCConnectionPopup sharedPopup] showWithTitle:(self.guilds.count > 0 && self.selectedChannel) ? @"Refreshing..." : @"Reconnecting..."];
 
+        CFTimeInterval reconnectScheduled = DCPerfNow();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-                /*
-                 * A background transition, newer reconnect, or logout may have
-                 * invalidated this attempt.
-                 */
-                if (reconnectGeneration != self.reconnectGeneration) {
-                    DBGLOG(@"Discarding stale reconnect attempt");
-                    return;
-                }
-
-                if (self.applicationSuspended) {
-                    self.isReconnecting = NO;
-                    self.reconnectPendingAfterForeground = YES;
-                    return;
-                }
-
-                self.isReconnecting = NO;
-
-                if (!self.token) {
-                    return;
-                }
-
-                [self startCommunicator];
+            if (reconnectGeneration != self.reconnectGeneration) return;
+            self.isReconnecting = NO;
+            if (self.applicationSuspended) {
+                self.reconnectPendingAfterForeground = YES;
+                return;
+            }
+            if (!self.token.length) return;
+            DCPerfLog(@"RecoveryPerf", @"reconnect timer fired (actual delay %.3fs)", DCPerfNow() - reconnectScheduled);
+            [self startCommunicator];
         });
-    });
+    };
+    if ([NSThread isMainThread]) work();
+    else dispatch_async(dispatch_get_main_queue(), work);
 }
 
 - (void)jitterBeat:(NSTimer *)timer {
+    if (timer != heartbeatTimer || self.applicationSuspended || !self.websocket) return;
     // Don't reset gotHeartbeat here — send the first heartbeat
     // but let the ACK arrive before arming the failure check
     [self sendJSON:@{
@@ -5513,16 +6270,15 @@ typedef struct {
     }];
     DBGLOG(@"Sending jitterbeat, starting heartbeat cycle");
     float heartbeatInterval = [[timer.userInfo objectForKey:@"heartbeatInterval"] floatValue];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        heartbeatTimer = [NSTimer scheduledTimerWithTimeInterval:heartbeatInterval
-                                                          target:self
-                                                        selector:@selector(sendHeartbeat:)
-                                                        userInfo:nil
-                                                         repeats:YES];
-    });
+    heartbeatTimer = [NSTimer scheduledTimerWithTimeInterval:heartbeatInterval
+                                                      target:self
+                                                    selector:@selector(sendHeartbeat:)
+                                                    userInfo:nil
+                                                     repeats:YES];
 }
 
 - (void)sendHeartbeat:(NSTimer *)timer {
+    if (self.applicationSuspended || !self.websocket || (timer && timer != heartbeatTimer)) return;
     if (!self.gotHeartbeat) {
         if (!self.didAuthenticate) {
             DBGLOG(@"Missing heartbeat ACK pre-READY, giving connection more time");
@@ -5571,12 +6327,6 @@ typedef struct {
                                                     selector:@selector(sendHeartbeat:)
                                                     userInfo:nil
                                                      repeats:YES];
-}
-
-// Once the 5 second identify cooldown is over
-- (void)refreshcanIdentify:(NSTimer *)timer {
-    self.canIdentify = true;
-    DBGLOG(@"Authentication cooldown ended");
 }
 
 - (void)initInflateStream {
@@ -5661,13 +6411,19 @@ typedef struct {
 }
 
 - (void)sendJSON:(NSDictionary *)dictionary {
+    WSWebSocket *socket = self.websocket;
+    if (!socket) return;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (![self isCurrentGatewaySocket:socket]) return;
         NSError *writeError = nil;
 
         NSData *jsonData = [NSJSONSerialization dataWithJSONObject:dictionary options:NSJSONWritingPrettyPrinted error:&writeError];
 
         NSString *jsonString = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-        [self.websocket sendText:jsonString];
+        if ([[dictionary objectForKey:@"op"] integerValue] == DCGatewayOpCodeIdentify) {
+            self.nextIdentifyTime = DCPerfNow() + 5.0;
+        }
+        [socket sendText:jsonString];
     });
 }
 
@@ -5681,25 +6437,26 @@ typedef struct {
 }
 
 - (void)prepareForLogout {
+    self.coldStartCachePending = NO;
+    NSConditionLock *barrier = self.coldStartModelBarrier;
+    self.coldStartModelBarrier = nil;
+    self.coldStartUserHydrationPending = NO;
+    self.coldStartHello = nil;
+    self.coldStartHelloSocket = nil;
+    [self.pendingPrivateChannelLookups removeAllObjects];
+    [self cancelForegroundProbe];
+    self.foregroundFastReconnect = NO;
+    self.reconnectGeneration++;
+    self.reconnectPendingAfterForeground = NO;
+    self.readyCommitInProgress = NO;
     self.readyCommitGeneration++;
     self.readyReadStateAvailable = NO;
     self.hasImportedReadStateThisProcess = NO;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [heartbeatTimer invalidate];
-        heartbeatTimer = nil;
-    });
-    [self.cooldownTimer invalidate];
-    self.cooldownTimer  = nil;
-    self.canIdentify    = YES;
-    self.sessionId        = nil;
-    self.resumeGatewayURL = nil;
-    self.sequenceNumber   = 0;
-    self.persistedSequenceNumber = 0;
-    [[DCCacheManager sharedInstance] invalidateGatewayCheckpoint];
-    WSWebSocket *oldSocket = self.websocket;
-    self.websocket = nil;
-    [oldSocket close];
-    [self resetInflateStream];
+    [self stopHeartbeatTimer];
+    [self clearGatewaySession];
+    [self retireGatewaySocket];
+    [barrier lock];
+    [barrier unlockWithCondition:1];
     self.isReconnecting = NO;
     self.reconnectAttempts = 0;
     self.livePresenceUserIDs = nil;
@@ -5749,8 +6506,10 @@ typedef struct {
     pthread_rwlock_wrlock(&DCUserRegistryLock);
     self.loadedUsers         = nil;
     pthread_rwlock_unlock(&DCUserRegistryLock);
+    self.cachedRoleGuilds = nil;
     self.loadedRoles         = nil;
     self.loadedEmojis        = nil;
+    self.cachedEmojiGuilds = nil;
     self.selectedGuild       = nil;
     self.selectedChannel     = nil;
     self.userChannelSettings = nil;

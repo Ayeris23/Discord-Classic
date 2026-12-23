@@ -16,6 +16,7 @@
 #import "DCMessage.h"
 
 extern NSString * const DCChannelMentionCountDidChangeNotification;
+extern NSComparisonResult DCCompareMessageIDs(id left, id right);
 
 typedef void (^DCAttachmentUploadProgressBlock)(CGFloat progress);
 typedef void (^DCAttachmentUploadCompletionBlock)(NSString *messageSnowflake, NSError *error);
@@ -40,9 +41,13 @@ typedef NS_ENUM(NSInteger, DCChannelType) {
 @property (strong, nonatomic) DCSnowflake* snowflake;
 // parent category (for channels) or id of text channel (for threads)
 @property (strong, nonatomic) DCSnowflake* parentID;
-@property (strong, nonatomic) NSString* name;
+@property (strong, atomic) NSString* name;
 @property (strong, nonatomic) DCSnowflake* lastMessageId;
 @property (strong, nonatomic) DCSnowflake* lastReadMessageId;
+// Runtime activity watermarks; not part of the durable channel archive.
+@property (copy, nonatomic) NSString *lastGatewayActivityMessageID;
+@property (copy, nonatomic) NSString *retrievedActivityMessageID;
+@property (assign, nonatomic) NSUInteger retrievedActivityGeneration;
 // Icon for a DM
 @property (strong, nonatomic) UIImage* icon;
 // Durable CDN hash for group-DM/channel icons. Runtime UIImage stays memory-only.
@@ -53,16 +58,21 @@ typedef NS_ENUM(NSInteger, DCChannelType) {
 @property (assign, nonatomic) BOOL readable;
 @property (assign, nonatomic) BOOL writeable;
 @property (strong, nonatomic) NSArray *permissionOverwrites;
+- (void)copyPermissionOverwritesToChannel:(DCChannel *)channel;
+- (id)permissionOverwriteCacheValue;
+- (NSArray *)compactCacheRecord;
+- (id)initWithCompactCacheRecord:(NSArray *)record;
 @property (assign, nonatomic) enum DCChannelType type;
 @property (assign, nonatomic) NSInteger position;
 // Canonical DCUser objects participating in a DM/group DM (excluding self).
-@property (strong, nonatomic) NSMutableArray* recipients;
+@property (strong, atomic) NSMutableArray* recipients;
 // Durable relationship keys used to relink recipients after a cold launch.
-@property (strong, nonatomic) NSArray* recipientIDs;
+@property (strong, atomic) NSArray* recipientIDs;
 @property (weak, nonatomic) DCGuild* parentGuild;
 // Holds NSDictionary* of Users
-@property (strong, nonatomic) NSArray* users;
+@property (strong, atomic) NSArray* users;
 
+- (void)refreshUnreadState;
 - (void)checkIfRead;
 - (void)sendTypingIndicator;
 - (void)sendMessage:(NSString*)message referencingMessage:(DCMessage*)referencedMessage disablePing:(BOOL)disablePing;
@@ -101,4 +111,9 @@ typedef NS_ENUM(NSInteger, DCChannelType) {
 - (NSArray*)getMessages:(int)numberOfMessages beforeMessage:(DCMessage*)message;
 - (NSArray*)getMessages:(int)numberOfMessages afterMessage:(DCMessage*)message;
 - (NSArray *)getMessages:(int)numberOfMessages aroundMessageID:(NSString *)messageID;
++ (NSData *)packedOverwritesForArray:(NSArray *)overwrites;
++ (NSData *)packedOverwritesForArray:(NSArray *)overwrites reusingData:(NSData *)cachedData;
+- (NSData *)packedOverwriteSnapshot;
+- (void)applyPreparedOverwrites:(NSArray *)overwrites packedData:(NSData *)packedData;
+- (id)metadataRevision;
 @end

@@ -132,6 +132,8 @@ static const NSUInteger DCChatLookupMaximumResults = 500;
 
         [[NSNotificationCenter defaultCenter] addObserver:self
             selector:@selector(userDataChanged:) name:@"RELOAD USER DATA" object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+            selector:@selector(userDataChanged:) name:@"USER AVATAR UPDATED" object:nil];
         [[NSNotificationCenter defaultCenter] addObserver:self
             selector:@selector(userDataChanged:) name:@"USER_PRESENCE_UPDATED" object:nil];
     }

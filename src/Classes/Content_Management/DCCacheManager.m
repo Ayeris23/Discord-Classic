@@ -13,38 +13,45 @@
 #import "DCMessage.h"
 #import "DCChannel.h"
 #import "DCGuild.h"
+#import "DCGuildFolder.h"
+#import "DCUserInfo.h"
+#import "DCRole.h"
+#import "DCEmoji.h"
+#import "DCEmojiStore.h"
 #import "DCChannelWindow.h"
 #import "DCServerCommunicator.h"
 #import "DCTools.h"
 #include <string.h>
+#import <CommonCrypto/CommonDigest.h>
 
 @interface DCChannel (CompactOverwriteCacheStats)
 + (void)resetCompactOverwriteCacheStats;
++ (void)finishCompactOverwriteCacheDecode;
 + (void)getCompactOverwriteCacheChannels:(NSUInteger *)channels
                                  entries:(NSUInteger *)entries
                                   bytes:(NSUInteger *)bytes;
 @end
 
-// Profiling is active only during the synchronous cold-start guild decode.
-static BOOL DCGuildProfileActive = NO;
+// Profiling is owned by the thread decoding the cold-start guild archive.
+static NSThread *DCGuildProfileThread = nil;
 static NSUInteger DCGuildProfileCounts[4];
 static CFTimeInterval DCGuildProfileTimes[4];
 static CFTimeInterval DCGuildProfileStepTimes[4];
 
 CFAbsoluteTime DCCacheGuildProfileBegin(void) {
-    return ([NSThread isMainThread] && DCGuildProfileActive)
+    return (DCGuildProfileThread == [NSThread currentThread])
         ? CFAbsoluteTimeGetCurrent() : 0;
 }
 
 void DCCacheGuildProfileEnd(DCCacheGuildObjectType type, CFAbsoluteTime start) {
-    if (start == 0 || ![NSThread isMainThread] || !DCGuildProfileActive ||
+    if (start == 0 || DCGuildProfileThread != [NSThread currentThread] ||
         type > DCCacheGuildObjectTypeEmoji) return;
     DCGuildProfileCounts[type]++;
     DCGuildProfileTimes[type] += CFAbsoluteTimeGetCurrent() - start;
 }
 
 void DCCacheGuildProfileStep(DCCacheGuildDecodeStep step, CFAbsoluteTime start) {
-    if (start == 0 || ![NSThread isMainThread] || !DCGuildProfileActive ||
+    if (start == 0 || DCGuildProfileThread != [NSThread currentThread] ||
         step > DCCacheGuildDecodeStepOverwrites) return;
     DCGuildProfileStepTimes[step] += CFAbsoluteTimeGetCurrent() - start;
 }
@@ -60,7 +67,18 @@ void DCCacheGuildProfileStep(DCCacheGuildDecodeStep step, CFAbsoluteTime start) 
 @property (strong, nonatomic) NSMutableDictionary *layoutCache;
 @property (strong, nonatomic) NSMutableDictionary *textLayoutFrameCache;
 @property (nonatomic, assign) dispatch_queue_t cacheQueue;
+@property (nonatomic, strong) NSObject *gatewayCheckpointLock;
+@property (nonatomic, assign) NSUInteger checkpointGeneration;
+@property (nonatomic, strong) NSDictionary *lastSavedUserRecords;
+@property (nonatomic, copy) NSString *userCacheBaseID;
+@property (nonatomic, copy) NSString *userCacheAccountID;
+@property (nonatomic, strong) NSDictionary *userCacheChanges;
+@property (nonatomic, assign) NSUInteger userCacheDeltaWrites;
+@property (nonatomic, assign) NSUInteger userCacheComparisonEpoch;
 @property (nonatomic, assign) dispatch_queue_t layoutCacheQueue;
+- (BOOL)writeDurableArchive:(id)root path:(NSString *)path label:(NSString *)label;
+- (NSString *)userInfoCachePath;
+- (void)resetUserCacheComparison;
 @end
 
 static NSComparisonResult DCCacheCompareSnowflakes(NSString *left, NSString *right) {
@@ -77,6 +95,289 @@ static NSString *DCCacheMessageIDFromJSON(NSDictionary *json) {
 static NSString *DCCacheChannelIDFromJSON(NSDictionary *json) {
     id value = [json objectForKey:@"channel_id"];
     return [value isKindOfClass:[NSString class]] ? value : nil;
+}
+
+// Copy only durable fields. These objects are never published to the live registries.
+static id DCCacheCopyValue(id value) {
+    if ([value isKindOfClass:[NSArray class]]) {
+        NSMutableArray *result = [NSMutableArray arrayWithCapacity:[value count]];
+        for (id item in value) [result addObject:DCCacheCopyValue(item)];
+        return [result copy];
+    }
+    if ([value isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *result = [NSMutableDictionary dictionaryWithCapacity:[value count]];
+        for (id key in value) [result setObject:DCCacheCopyValue([value objectForKey:key]) forKey:key];
+        return [result copy];
+    }
+    return [value copy];
+}
+
+static DCChannel *DCCacheChannelSnapshot(DCChannel *channel) {
+    DCChannel *copy = [DCChannel new];
+    // Set the count before the ID so no live mention notification is posted.
+    copy.mentionCount = channel.mentionCount;
+    copy.snowflake = [channel.snowflake copy];
+    copy.parentID = [channel.parentID copy];
+    copy.name = [channel.name copy];
+    copy.lastMessageId = [channel.lastMessageId copy];
+    copy.lastReadMessageId = [channel.lastReadMessageId copy];
+    copy.muted = channel.muted;
+    copy.readable = channel.readable;
+    copy.writeable = channel.writeable;
+    // Overwrite entries are immutable JSON records; channel updates replace the array.
+    [channel copyPermissionOverwritesToChannel:copy];
+    copy.type = channel.type;
+    copy.position = channel.position;
+    copy.iconID = [channel.iconID copy];
+    copy.recipientIDs = DCCacheCopyValue(channel.recipientIDs);
+    if (channel.recipients.count) {
+        copy.recipients = [NSMutableArray arrayWithCapacity:channel.recipients.count];
+        for (DCUser *recipient in [channel.recipients copy]) {
+            if (![recipient isKindOfClass:[DCUser class]]) continue;
+            DCUser *identity = [DCUser new];
+            identity.snowflake = [recipient.snowflake copy];
+            identity.username = [[recipient displayName] copy];
+            [copy.recipients addObject:identity];
+        }
+    }
+    return copy;
+}
+
+static NSArray *DCCacheGuildSnapshot(NSArray *guilds) {
+    NSMutableArray *result = [NSMutableArray arrayWithCapacity:guilds.count];
+    for (DCGuild *guild in guilds) {
+        @autoreleasepool {
+            DCGuild *copy = [DCGuild new];
+            copy.snowflake = [guild.snowflake copy];
+            copy.name = [guild.name copy];
+            copy.ownerID = [guild.ownerID copy];
+            copy.memberCount = guild.memberCount;
+            copy.muted = guild.muted;
+            copy.iconID = [guild.iconID copy];
+            copy.iconURL = [guild.iconURL copy];
+            copy.bannerID = [guild.bannerID copy];
+            [guild refreshMetadataFingerprintStates];
+            NSMutableDictionary *channelState = guild.channelFingerprintState;
+            NSMutableDictionary *roleState = guild.roleFingerprintState;
+            NSArray *channels = [guild channelsSnapshot];
+            copy.channels = [NSMutableArray arrayWithCapacity:channels.count];
+            for (DCChannel *channel in channels)
+                [copy.channels addObject:DCCacheChannelSnapshot(channel)];
+            [copy restoreRoleRecords:[guild roleRecordsSnapshot]];
+            [guild refreshMetadataFingerprintStates];
+            copy.channelFingerprintState = channelState == guild.channelFingerprintState ? channelState : [NSMutableDictionary dictionary];
+            copy.roleFingerprintState = roleState == guild.roleFingerprintState ? roleState : [NSMutableDictionary dictionary];
+            copy.emojiStore = guild.emojiStore;
+            copy.userRoles = [DCCacheCopyValue(guild.userRoles) mutableCopy];
+            [result addObject:copy];
+        }
+    }
+    return [result copy];
+}
+
+// Buffer small fields to avoid a digest update for every property.
+typedef struct {
+    CC_SHA256_CTX digest;
+    unsigned char buffer[4096];
+    size_t used;
+} DCGuildHasher;
+
+static void DCGuildHashBytes(DCGuildHasher *hasher, const void *bytes, size_t length) {
+    const unsigned char *source = bytes;
+    while (length) {
+        size_t available = sizeof(hasher->buffer) - hasher->used;
+        size_t count = length < available ? length : available;
+        memcpy(hasher->buffer + hasher->used, source, count);
+        hasher->used += count;
+        source += count;
+        length -= count;
+        if (hasher->used == sizeof(hasher->buffer)) {
+            CC_SHA256_Update(&hasher->digest, hasher->buffer, (CC_LONG)hasher->used);
+            hasher->used = 0;
+        }
+    }
+}
+
+static void DCGuildHashTag(DCGuildHasher *hasher, unsigned char tag) {
+    DCGuildHashBytes(hasher, &tag, sizeof(tag));
+}
+
+static void DCGuildHashInteger(DCGuildHasher *hasher, uint64_t value) {
+    DCGuildHashBytes(hasher, &value, sizeof(value));
+}
+
+static void DCGuildHashString(DCGuildHasher *hasher, NSString *value) {
+    if (!value || (id)value == [NSNull null]) {
+        DCGuildHashTag(hasher, value ? 6 : 0);
+        return;
+    }
+    if (![value isKindOfClass:[NSString class]]) {
+        [NSException raise:NSInvalidArgumentException format:@"Unsupported guild cache string value: %@", [value class]];
+    }
+    DCGuildHashTag(hasher, 3);
+    CFStringRef string = (__bridge CFStringRef)value;
+    CFIndex length = CFStringGetLength(string);
+    DCGuildHashInteger(hasher, (uint64_t)length);
+    const UniChar *direct = CFStringGetCharactersPtr(string);
+    if (direct) {
+        DCGuildHashBytes(hasher, direct, (size_t)length * sizeof(UniChar));
+        return;
+    }
+    UniChar characters[128];
+    for (CFIndex offset = 0; offset < length;) {
+        CFIndex count = MIN((CFIndex)128, length - offset);
+        CFStringGetCharacters(string, CFRangeMake(offset, count), characters);
+        DCGuildHashBytes(hasher, characters, (size_t)count * sizeof(UniChar));
+        offset += count;
+    }
+}
+
+static void DCGuildHashValue(DCGuildHasher *hasher, id value) {
+    if (!value || value == [NSNull null]) {
+        DCGuildHashTag(hasher, value ? 6 : 0);
+    } else if ([value isKindOfClass:[NSString class]]) {
+        DCGuildHashString(hasher, value);
+    } else if ([value isKindOfClass:[NSArray class]]) {
+        DCGuildHashTag(hasher, 1);
+        DCGuildHashInteger(hasher, [value count]);
+        for (id item in value) DCGuildHashValue(hasher, item);
+    } else if ([value isKindOfClass:[NSDictionary class]]) {
+        DCGuildHashTag(hasher, 2);
+        DCGuildHashInteger(hasher, [value count]);
+        for (NSString *key in [[value allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+            DCGuildHashString(hasher, key);
+            DCGuildHashValue(hasher, [value objectForKey:key]);
+        }
+    } else if ([value isKindOfClass:[NSNumber class]]) {
+        DCGuildHashTag(hasher, 4);
+        DCGuildHashString(hasher, [value stringValue]);
+    } else if ([value isKindOfClass:[NSData class]]) {
+        DCGuildHashTag(hasher, 5);
+        DCGuildHashInteger(hasher, [value length]);
+        DCGuildHashBytes(hasher, [value bytes], [value length]);
+    } else {
+        [NSException raise:NSInvalidArgumentException format:@"Unsupported guild cache fingerprint value: %@", [value class]];
+    }
+}
+
+static NSData *DCGuildFinishHash(DCGuildHasher *hasher) {
+    if (hasher->used) CC_SHA256_Update(&hasher->digest, hasher->buffer, (CC_LONG)hasher->used);
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &hasher->digest);
+    return [NSData dataWithBytes:digest length:sizeof(digest)];
+}
+
+static NSData *DCGuildCollectionFingerprint(NSMutableDictionary *state, id (^records)(void), NSUInteger *reused) {
+    @synchronized(state) {
+        NSData *digest = state[@"digest"];
+        if (digest) { (*reused)++; return digest; }
+        DCGuildHasher hasher;
+        hasher.used = 0;
+        CC_SHA256_Init(&hasher.digest);
+        DCGuildHashValue(&hasher, records());
+        digest = DCGuildFinishHash(&hasher);
+        state[@"digest"] = digest;
+        return digest;
+    }
+}
+
+// Fingerprint only the fields written by the guild, channel, role and emoji coders.
+static NSData *DCGuildFingerprint(DCGuild *guild, NSUInteger *reused) {
+    const char *field = "initialization";
+    id objectID = guild.snowflake;
+    @try {
+        DCGuildHasher hasher;
+        hasher.used = 0;
+        CC_SHA256_Init(&hasher.digest);
+#define DC_HASH(value) do { field = #value; DCGuildHashValue(&hasher, (value)); } while (0)
+#define DC_STRING(value) do { field = #value; DCGuildHashString(&hasher, (value)); } while (0)
+#define DC_INTEGER(value) do { field = #value; DCGuildHashInteger(&hasher, (uint64_t)(value)); } while (0)
+        DC_STRING(guild.snowflake); DC_STRING(guild.name); DC_STRING(guild.ownerID);
+        DC_INTEGER(guild.memberCount); DC_INTEGER(guild.muted);
+        DC_STRING(guild.iconID); DC_STRING(guild.iconURL); DC_STRING(guild.bannerID);
+        DC_HASH(guild.userRoles);
+        DC_INTEGER(guild.channels.count);
+        for (DCChannel *channel in guild.channels) {
+            @autoreleasepool {
+                objectID = channel.snowflake;
+                DC_STRING(channel.snowflake);
+                DC_STRING(channel.lastMessageId); DC_STRING(channel.lastReadMessageId);
+                DC_INTEGER(channel.mentionCount); DC_INTEGER(channel.muted);
+                DC_INTEGER(channel.readable); DC_INTEGER(channel.writeable);
+                DC_HASH(channel.recipientIDs);
+                DC_INTEGER(channel.recipients.count);
+                for (DCUser *recipient in channel.recipients) {
+                    objectID = recipient.snowflake;
+                    DC_STRING(recipient.snowflake); DC_STRING(recipient.username);
+                }
+            }
+        }
+        field = "channel metadata";
+        NSData *channelDigest = DCGuildCollectionFingerprint(guild.channelFingerprintState, ^id{
+            NSMutableArray *metadata = [NSMutableArray arrayWithCapacity:guild.channels.count];
+            for (DCChannel *channel in guild.channels) {
+                [metadata addObject:@[channel.snowflake ?: (id)@[], channel.parentID ?: (id)@[],
+                    channel.name ?: (id)@[], @(channel.type), @(channel.position),
+                    channel.iconID ?: (id)@[], [channel permissionOverwriteCacheValue]]];
+            }
+            return metadata;
+        }, reused);
+        DC_HASH(channelDigest);
+        field = "role records";
+        NSData *roleDigest = DCGuildCollectionFingerprint(guild.roleFingerprintState, ^id{ return [guild roleRecordsSnapshot]; }, reused);
+        DC_HASH(roleDigest);
+        DC_STRING(guild.emojiStore.fingerprint);
+#undef DC_HASH
+#undef DC_STRING
+#undef DC_INTEGER
+        if (hasher.used) CC_SHA256_Update(&hasher.digest, hasher.buffer, (CC_LONG)hasher.used);
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256_Final(digest, &hasher.digest);
+        return [NSData dataWithBytes:digest length:sizeof(digest)];
+    } @catch (NSException *exception) {
+        NSLog(@"[DCCacheManager] Guild fingerprint failed guild=%@ object=%@ field=%s: %@", guild.snowflake, objectID, field, exception);
+        @throw;
+    }
+}
+
+static NSString *DCGuildCacheKey(DCGuild *guild) {
+    id identifier = guild.snowflake;
+    if (!identifier || identifier == [NSNull null]) return @"private";
+    if (![identifier isKindOfClass:[NSString class]]) {
+        [NSException raise:NSInvalidArgumentException format:@"Invalid guild cache identifier type: %@", [identifier class]];
+    }
+    return [identifier length] ? identifier : @"private";
+}
+
+static BOOL DCGuildCacheValidFilename(id name) {
+    if (![name isKindOfClass:[NSString class]] || [name length] != 44 || ![name hasSuffix:@".archive"]) return NO;
+    NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:@"0123456789ABCDEFabcdef-"];
+    return [[name substringToIndex:36] rangeOfCharacterFromSet:[allowed invertedSet]].location == NSNotFound;
+}
+
+static DCUserInfo *DCCacheUserInfoSnapshot(DCUserInfo *info) {
+    if (!info) return nil;
+    DCUserInfo *copy = [DCUserInfo new];
+    copy.username = [info.username copy];
+    copy.globalName = [info.globalName copy];
+    copy.id = [info.id copy];
+    copy.avatar = [info.avatar copy];
+    copy.avatarDecorationID = [info.avatarDecorationID copy];
+    copy.discriminator = info.discriminator;
+    copy.guildPositions = [DCCacheCopyValue(info.guildPositions) mutableCopy];
+    if (info.guildFolders) {
+        copy.guildFolders = [NSMutableArray arrayWithCapacity:info.guildFolders.count];
+        for (DCGuildFolder *folder in [info.guildFolders copy]) {
+            DCGuildFolder *entry = [DCGuildFolder new];
+            entry.name = [folder.name copy];
+            entry.color = folder.color;
+            entry.id = folder.id;
+            entry.guildIds = DCCacheCopyValue(folder.guildIds);
+            entry.opened = folder.opened;
+            [copy.guildFolders addObject:entry];
+        }
+    }
+    return copy;
 }
 
 @implementation DCCacheManager
@@ -99,6 +400,7 @@ static NSString *DCCacheChannelIDFromJSON(NSDictionary *json) {
         _emojiCache      = [NSMutableDictionary dictionary];
         _layoutCache     = [NSMutableDictionary dictionary];
         _textLayoutFrameCache = [NSMutableDictionary dictionary];
+        self.gatewayCheckpointLock = [NSObject new];
         self.cacheQueue = dispatch_queue_create("com.discordclassic.cacheQueue", DISPATCH_QUEUE_SERIAL);
         self.layoutCacheQueue = dispatch_queue_create("com.discordclassic.layoutCacheQueue", DISPATCH_QUEUE_SERIAL);
     }
@@ -347,6 +649,7 @@ static NSString *DCCacheChannelIDFromJSON(NSDictionary *json) {
 // --- Memory management ---
 
 - (void)handleMemoryWarning {
+    dispatch_async(self.cacheQueue, ^{ [self resetUserCacheComparison]; });
     dispatch_sync(self.layoutCacheQueue, ^{
         // Flush attributed content from message entries but keep heights.
         for (DCMessageCacheEntry *entry in self.messageCache.allValues) {
@@ -362,6 +665,7 @@ static NSString *DCCacheChannelIDFromJSON(NSDictionary *json) {
 }
 
 - (void)handleMemoryWarningPreservingSnowflakes:(NSSet *)preservedSnowflakes {
+    dispatch_async(self.cacheQueue, ^{ [self resetUserCacheComparison]; });
     NSSet *keep = [preservedSnowflakes isKindOfClass:[NSSet class]]
         ? preservedSnowflakes : [NSSet set];
 
@@ -878,6 +1182,7 @@ static NSString * const DCLastActiveChatChannelIDKey =
     }
 
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if ([[defaults objectForKey:DCLastActiveChatChannelIDKey] isEqual:channelSnowflake]) return;
     [defaults setObject:channelSnowflake forKey:DCLastActiveChatChannelIDKey];
 
     // Navigation changes are infrequent, so make this crash-safe rather than
@@ -940,107 +1245,115 @@ static const NSInteger DCGatewayCheckpointVersion = 1;
         stringByAppendingPathComponent:@"dc_gateway_checkpoint.archive"];
 }
 
-- (void)saveGatewayCheckpointWithSessionID:(NSString *)sessionID
-                                 resumeURL:(NSString *)resumeURL
-                                  sequence:(NSInteger)sequence
-                                    userID:(NSString *)userID
-                                completion:(void (^)(BOOL success))completion {
-    if (![sessionID isKindOfClass:[NSString class]] || sessionID.length == 0 ||
-        ![resumeURL isKindOfClass:[NSString class]] || resumeURL.length == 0 ||
-        sequence <= 0 ||
-        ![userID isKindOfClass:[NSString class]] || userID.length == 0) {
-        if (completion) {
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
-        }
-        return;
+- (BOOL)writeGatewayCheckpointWithSessionID:(NSString *)sessionID
+                                  resumeURL:(NSString *)resumeURL
+                                   sequence:(NSInteger)sequence
+                                     userID:(NSString *)userID
+                                 generation:(NSUInteger)generation {
+    @synchronized(self.gatewayCheckpointLock) {
+        if (generation != self.checkpointGeneration) return NO;
+        NSDictionary *root = @{
+            @"version" : @(DCGatewayCheckpointVersion),
+            @"sessionID" : sessionID,
+            @"resumeURL" : resumeURL,
+            @"sequence" : @(sequence),
+            @"userID" : userID,
+            @"savedAt" : [NSDate date]
+        };
+        return [self writeDurableArchive:root path:[self gatewayCheckpointPath] label:@"gateway checkpoint"];
     }
+}
 
-    NSString *sessionCopy = [sessionID copy];
-    NSString *resumeCopy = [resumeURL copy];
-    NSString *userCopy = [userID copy];
-    NSString *path = [self gatewayCheckpointPath];
-
-    /*
-     * cacheQueue is also used by the asynchronous user/message-window writers.
-     * Callers enqueue this method only after those writes, so reaching this
-     * block is the durability barrier for the sequence number being saved.
-     */
-    dispatch_async(self.cacheQueue, ^{
-        BOOL success = NO;
-        @autoreleasepool {
-            @try {
-                NSDictionary *root = @{
-                    @"version" : [NSNumber numberWithInteger:DCGatewayCheckpointVersion],
-                    @"sessionID" : sessionCopy,
-                    @"resumeURL" : resumeCopy,
-                    @"sequence" : [NSNumber numberWithInteger:sequence],
-                    @"userID" : userCopy,
-                    @"savedAt" : [NSDate date]
-                };
-                NSData *data = [NSKeyedArchiver archivedDataWithRootObject:root];
-                success = [data writeToFile:path atomically:YES];
-                if (!success) {
-                    NSLog(@"[DCCacheManager] Gateway checkpoint save failed writing %@", path);
-                }
-            }
-            @catch (NSException *e) {
-                NSLog(@"[DCCacheManager] Gateway checkpoint save failed: %@", e);
-                [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
-            }
+// Retire the previous cursor before changing any of its backing archives.
+- (BOOL)beginGatewayCacheWriteForGeneration:(NSUInteger)generation {
+    @synchronized(self.gatewayCheckpointLock) {
+        if (generation != self.checkpointGeneration) return NO;
+        NSString *path = [self gatewayCheckpointPath];
+        NSFileManager *files = [NSFileManager defaultManager];
+        if ([files fileExistsAtPath:path] && ![files removeItemAtPath:path error:nil]) {
+            NSLog(@"[DCCacheManager] Could not retire previous gateway checkpoint");
+            return NO;
         }
+        return YES;
+    }
+}
 
-        if (completion) {
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(success); });
+- (BOOL)writeDurableArchive:(id)root path:(NSString *)path label:(NSString *)label {
+    if (!root) return NO;
+    CFTimeInterval started = DCPerfNow();
+    BOOL success = NO;
+    CFTimeInterval encodedAt = started;
+    @autoreleasepool {
+        @try {
+            NSData *data = [NSKeyedArchiver archivedDataWithRootObject:root];
+            encodedAt = DCPerfNow();
+            success = [data writeToFile:path atomically:YES];
         }
-    });
+        @catch (NSException *e) {
+            NSLog(@"[DCCacheManager] %@ save failed: %@", label, e);
+        }
+    }
+    if (!success) NSLog(@"[DCCacheManager] %@ save failed writing %@", label, path);
+    CFTimeInterval finished = DCPerfNow();
+    DCPerfLog(@"CachePerf", @"%@ disk save %.3fs (encode %.3fs write/cleanup %.3fs) success=%d",
+              label, finished - started, encodedAt - started, finished - encodedAt, success);
+    return success;
 }
 
 - (NSDictionary *)loadGatewayCheckpoint {
-    NSString *path = [self gatewayCheckpointPath];
-    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return nil;
+    @synchronized(self.gatewayCheckpointLock) {
+        NSString *path = [self gatewayCheckpointPath];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return nil;
 
-    @try {
-        NSDictionary *root = [NSKeyedUnarchiver unarchiveObjectWithFile:path];
-        if (![root isKindOfClass:[NSDictionary class]]) {
+        @try {
+            NSDictionary *root = [NSKeyedUnarchiver unarchiveObjectWithFile:path];
+            if (![root isKindOfClass:[NSDictionary class]]) {
+                [self invalidateGatewayCheckpoint];
+                return nil;
+            }
+
+            id version = [root objectForKey:@"version"];
+            if (![version respondsToSelector:@selector(integerValue)] ||
+                [version integerValue] != DCGatewayCheckpointVersion) {
+                [self invalidateGatewayCheckpoint];
+                return nil;
+            }
+
+            NSString *sessionID = [root objectForKey:@"sessionID"];
+            NSString *resumeURL = [root objectForKey:@"resumeURL"];
+            id sequence = [root objectForKey:@"sequence"];
+            NSString *userID = [root objectForKey:@"userID"];
+            if (![sessionID isKindOfClass:[NSString class]] || sessionID.length == 0 ||
+                ![resumeURL isKindOfClass:[NSString class]] || resumeURL.length == 0 ||
+                ![sequence respondsToSelector:@selector(integerValue)] ||
+                [sequence integerValue] <= 0 ||
+                ![userID isKindOfClass:[NSString class]] || userID.length == 0) {
+                [self invalidateGatewayCheckpoint];
+                return nil;
+            }
+            return root;
+        }
+        @catch (NSException *e) {
+            NSLog(@"[DCCacheManager] Gateway checkpoint corrupt, discarding: %@", e);
             [self invalidateGatewayCheckpoint];
             return nil;
         }
-
-        id version = [root objectForKey:@"version"];
-        if (![version respondsToSelector:@selector(integerValue)] ||
-            [version integerValue] != DCGatewayCheckpointVersion) {
-            [self invalidateGatewayCheckpoint];
-            return nil;
-        }
-
-        NSString *sessionID = [root objectForKey:@"sessionID"];
-        NSString *resumeURL = [root objectForKey:@"resumeURL"];
-        id sequence = [root objectForKey:@"sequence"];
-        NSString *userID = [root objectForKey:@"userID"];
-        if (![sessionID isKindOfClass:[NSString class]] || sessionID.length == 0 ||
-            ![resumeURL isKindOfClass:[NSString class]] || resumeURL.length == 0 ||
-            ![sequence respondsToSelector:@selector(integerValue)] ||
-            [sequence integerValue] <= 0 ||
-            ![userID isKindOfClass:[NSString class]] || userID.length == 0) {
-            [self invalidateGatewayCheckpoint];
-            return nil;
-        }
-        return root;
     }
-    @catch (NSException *e) {
-        NSLog(@"[DCCacheManager] Gateway checkpoint corrupt, discarding: %@", e);
-        [self invalidateGatewayCheckpoint];
-        return nil;
+}
+
+- (NSUInteger)gatewayCheckpointGeneration {
+    @synchronized(self.gatewayCheckpointLock) {
+        return self.checkpointGeneration;
     }
 }
 
 - (void)invalidateGatewayCheckpoint {
     NSString *path = [self gatewayCheckpointPath];
-    // Serialize removal behind any already-queued save so an invalid session or
-    // logout cannot be resurrected by an older asynchronous checkpoint.
-    dispatch_sync(self.cacheQueue, ^{
+    // Reject older queued writes without waiting for unrelated cache archives.
+    @synchronized(self.gatewayCheckpointLock) {
+        self.checkpointGeneration++;
         [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
-    });
+    }
 }
 
 // --- Guild/structure cache (disk-backed) ---
@@ -1052,34 +1365,145 @@ static const NSInteger DCGatewayCheckpointVersion = 1;
     return [documents stringByAppendingPathComponent:@"dc_guild_cache.archive"];
 }
 
-- (void)saveGuilds:(NSArray *)guilds {
-    if (!guilds.count) return;
+- (NSString *)guildRecordsPath {
+    return [[self guildCachePath] stringByAppendingString:@".records"];
+}
+
+- (NSArray *)decodeGuildManifest:(NSDictionary *)manifest {
+    if (![manifest isKindOfClass:[NSDictionary class]] || ![[manifest objectForKey:@"version"] isEqual:@1]) return nil;
+    NSArray *entries = [manifest objectForKey:@"entries"];
+    if (![entries isKindOfClass:[NSArray class]] || !entries.count) return nil;
+    NSMutableArray *guilds = [NSMutableArray arrayWithCapacity:entries.count];
+    NSMutableSet *keys = [NSMutableSet set];
+    for (NSDictionary *entry in entries) {
+        @autoreleasepool {
+            if (![entry isKindOfClass:[NSDictionary class]]) return nil;
+            NSString *key = [entry objectForKey:@"key"];
+            NSString *file = [entry objectForKey:@"file"];
+            if (![key isKindOfClass:[NSString class]] || !key.length || [keys containsObject:key] ||
+                !DCGuildCacheValidFilename(file)) return nil;
+            id guild = [NSKeyedUnarchiver unarchiveObjectWithFile:[[self guildRecordsPath] stringByAppendingPathComponent:file]];
+            if (![guild isKindOfClass:[DCGuild class]] || ![DCGuildCacheKey(guild) isEqualToString:key]) return nil;
+            [keys addObject:key];
+            [guilds addObject:guild];
+        }
+    }
+    if (([[manifest objectForKey:@"recordFormat"] isEqual:@3] || [[manifest objectForKey:@"recordFormat"] isEqual:@4] || [[manifest objectForKey:@"recordFormat"] isEqual:@5])) {
+        NSMutableSet *retained = [NSMutableSet set];
+        for (DCGuild *guild in guilds) if (guild.emojiStore.fingerprint)
+            [retained addObject:[guild.emojiStore.fingerprint stringByAppendingString:@".emoji"]];
+        NSFileManager *files = [NSFileManager defaultManager];
+        for (NSString *file in [files contentsOfDirectoryAtPath:[self guildRecordsPath] error:nil]) {
+            if ([[file pathExtension] isEqualToString:@"emoji"] && ![retained containsObject:file])
+                [files removeItemAtPath:[[self guildRecordsPath] stringByAppendingPathComponent:file] error:nil];
+        }
+    }
+    return guilds;
+}
+
+- (BOOL)writeGuildRecords:(NSArray *)guilds accountID:(NSString *)accountID generation:(NSUInteger)generation {
+    CFTimeInterval started = DCPerfNow();
     NSString *path = [self guildCachePath];
+    NSString *directory = [self guildRecordsPath];
+    NSFileManager *files = [NSFileManager defaultManager];
+    NSMutableArray *created = [NSMutableArray array];
+    NSMutableArray *entries = [NSMutableArray arrayWithCapacity:guilds.count];
+    NSMutableDictionary *previous = [NSMutableDictionary dictionary];
+    NSMutableSet *keys = [NSMutableSet set];
+    BOOL success = NO;
+    NSUInteger reused = 0;
+    NSUInteger collectionsReused = 0;
+    NSUInteger collectionsChecked = 0;
+    CFTimeInterval fingerprintTime = 0;
+    NSString *currentKey = nil;
+    NSString *phase = @"manifest read";
     @try {
-        [NSKeyedArchiver archiveRootObject:guilds toFile:path];
+        // Legacy archives have no manifest. Avoid decoding their entire graph again.
+        NSString *manifestPath = [directory stringByAppendingPathComponent:@"manifest.plist"];
+        NSDictionary *old = [NSDictionary dictionaryWithContentsOfFile:manifestPath];
+        if ([[old objectForKey:@"version"] isEqual:@1] && [[old objectForKey:@"fingerprintVersion"] isEqual:@7] && [[old objectForKey:@"recordFormat"] isEqual:@4] && [[old objectForKey:@"accountID"] isEqual:accountID]) {
+            for (NSDictionary *entry in [old objectForKey:@"entries"]) {
+                if ([entry isKindOfClass:[NSDictionary class]] && [[entry objectForKey:@"key"] isKindOfClass:[NSString class]])
+                    [previous setObject:entry forKey:[entry objectForKey:@"key"]];
+            }
+        }
+        if (![files createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil]) return NO;
+        BOOL complete = YES;
+        for (DCGuild *guild in guilds) {
+            @autoreleasepool {
+                if (generation != [self gatewayCheckpointGeneration]) { complete = NO; break; }
+                phase = @"cache key";
+                currentKey = nil;
+                NSString *key = DCGuildCacheKey(guild);
+                currentKey = key;
+                if ([keys containsObject:key]) { complete = NO; break; }
+                [keys addObject:key];
+                phase = @"fingerprint";
+                CFTimeInterval hashStarted = DCPerfNow();
+                NSData *fingerprint = DCGuildFingerprint(guild, &collectionsReused);
+                collectionsChecked += 2;
+                fingerprintTime += DCPerfNow() - hashStarted;
+                phase = @"record comparison";
+                NSDictionary *entry = [previous objectForKey:key];
+                NSString *file = [entry objectForKey:@"file"];
+                if (DCGuildCacheValidFilename(file) && [fingerprint isEqual:[entry objectForKey:@"fingerprint"]] &&
+                    [files fileExistsAtPath:[directory stringByAppendingPathComponent:file]]) {
+                    [entries addObject:entry];
+                    reused++;
+                    continue;
+                }
+                phase = @"record write";
+                CFUUIDRef uuid = CFUUIDCreate(kCFAllocatorDefault);
+                NSString *identifier = CFBridgingRelease(CFUUIDCreateString(kCFAllocatorDefault, uuid));
+                CFRelease(uuid);
+                file = [identifier stringByAppendingString:@".archive"];
+                NSString *recordPath = [directory stringByAppendingPathComponent:file];
+                [created addObject:recordPath];
+                if (![self writeDurableArchive:guild path:recordPath label:@"guild record"]) { complete = NO; break; }
+                [entries addObject:@{@"key": key, @"file": file, @"fingerprint": fingerprint}];
+            }
+        }
+        if (complete && entries.count == guilds.count && generation == [self gatewayCheckpointGeneration]) {
+            phase = @"manifest publication";
+            NSDictionary *manifest = @{@"version": @1, @"fingerprintVersion": @7, @"recordFormat": @4, @"accountID": accountID, @"entries": entries};
+            // Publish the manifest last; old records remain intact until publication succeeds.
+            success = [manifest writeToFile:manifestPath atomically:YES];
+            if (success) {
+                [files removeItemAtPath:path error:nil];
+                NSMutableSet *retained = [NSMutableSet set];
+                for (NSDictionary *entry in entries) [retained addObject:[entry objectForKey:@"file"]];
+                for (NSString *file in [files contentsOfDirectoryAtPath:directory error:nil]) {
+                    if (DCGuildCacheValidFilename(file) && ![retained containsObject:file])
+                        [files removeItemAtPath:[directory stringByAppendingPathComponent:file] error:nil];
+                }
+            }
+        }
     }
-    @catch (NSException *e) {
-        NSLog(@"[DCCacheManager] Guild cache save failed: %@", e);
-        // Remove any partial file that may have been written
-        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    @catch (NSException *exception) {
+        NSLog(@"[DCCacheManager] Guild record save failed key=%@ phase=%@: %@", currentKey, phase, exception);
     }
+    if (!success) for (NSString *file in created) [files removeItemAtPath:file error:nil];
+    DCPerfLog(@"CachePerf", @"guild collection fingerprints %lu reused / %lu checked",
+              (unsigned long)collectionsReused, (unsigned long)collectionsChecked);
+    DCPerfLog(@"CachePerf", @"guild incremental %lu reused / %lu written fingerprint %.3fs total %.3fs success=%d",
+              (unsigned long)reused, (unsigned long)created.count, fingerprintTime, DCPerfNow() - started, success);
+    return success;
 }
 
 - (NSArray *)loadCachedGuilds {
     NSString *path = [self guildCachePath];
-    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return nil;
-
-    // Keep the archive format unchanged while separately measuring file reading
-    // and NSCoding reconstruction. The temporary data buffer is released when
-    // decoding completes.
+    NSString *manifestPath = [[self guildRecordsPath] stringByAppendingPathComponent:@"manifest.plist"];
+    BOOL incremental = [[NSFileManager defaultManager] fileExistsAtPath:manifestPath];
+    if (!incremental && ![[NSFileManager defaultManager] fileExistsAtPath:path]) return nil;
     @try {
         NSArray *guilds = nil;
         @autoreleasepool {
             CFAbsoluteTime readStart = CFAbsoluteTimeGetCurrent();
-            NSData *data = [NSData dataWithContentsOfFile:path];
+            NSData *data = [NSData dataWithContentsOfFile:incremental ? manifestPath : path];
             CFTimeInterval readTime = CFAbsoluteTimeGetCurrent() - readStart;
             if (!data) {
                 NSLog(@"[GuildCachePerf] Could not read guild archive");
+                if (incremental) [self invalidateGuildCache];
                 return nil;
             }
 
@@ -1088,16 +1512,25 @@ static const NSInteger DCGatewayCheckpointVersion = 1;
             memset(DCGuildProfileTimes, 0, sizeof(DCGuildProfileTimes));
             memset(DCGuildProfileStepTimes, 0, sizeof(DCGuildProfileStepTimes));
             CFAbsoluteTime decodeStart = CFAbsoluteTimeGetCurrent();
-            DCGuildProfileActive = YES;
+            DCGuildProfileThread = [NSThread currentThread];
             id decoded = nil;
             @try {
-                decoded = [NSKeyedUnarchiver unarchiveObjectWithData:data];
+                if (incremental) {
+                    NSDictionary *manifest = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:nil];
+                    decoded = [self decodeGuildManifest:manifest];
+                    if (!decoded) [NSException raise:NSInvalidArgumentException format:@"Invalid guild manifest or record"];
+                    DCPerfLog(@"GuildCachePerf", @"guild incremental restored %lu records", (unsigned long)[decoded count]);
+                } else {
+                    decoded = [NSKeyedUnarchiver unarchiveObjectWithData:data];
+                }
             }
             @finally {
-                DCGuildProfileActive = NO;
+                DCGuildProfileThread = nil;
+                [DCChannel finishCompactOverwriteCacheDecode];
             }
             CFTimeInterval decodeTime = CFAbsoluteTimeGetCurrent() - decodeStart;
-            NSLog(@"[GuildCachePerf] archive %lu bytes read %.3fs decode %.3fs total %.3fs",
+            NSLog(@"[GuildCachePerf] %@ %lu bytes read %.3fs decode %.3fs total %.3fs",
+                  incremental ? @"manifest (record reads included in decode)" : @"archive",
                   (unsigned long)data.length, readTime, decodeTime,
                   readTime + decodeTime);
             NSLog(@"[GuildCachePerf] objects guild %lu/%.1fms channel %lu/%.1fms role %lu/%.1fms emoji %lu/%.1fms (inclusive)",
@@ -1126,16 +1559,20 @@ static const NSInteger DCGatewayCheckpointVersion = 1;
         return guilds;
     }
     @catch (NSException *e) {
-        DCGuildProfileActive = NO;
+        DCGuildProfileThread = nil;
         NSLog(@"[DCCacheManager] Guild cache corrupt, discarding: %@", e);
-        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        [self invalidateGuildCache];
         return nil;
     }
 }
 
 - (void)invalidateGuildCache {
+    [self invalidateGatewayCheckpoint];
     NSString *path = [self guildCachePath];
-    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    dispatch_sync(self.cacheQueue, ^{
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        [[NSFileManager defaultManager] removeItemAtPath:[self guildRecordsPath] error:nil];
+    });
 }
 
 // --- Display Layout cache (disk-backed) ---
@@ -1270,38 +1707,36 @@ static const NSInteger DCUserCacheVersion = 1;
 }
 
 - (NSDictionary *)persistentRecordForUser:(DCUser *)user {
-    if (!user || !user.snowflake) return nil;
-
-    NSMutableDictionary *record = [NSMutableDictionary dictionary];
-    [record setObject:user.snowflake forKey:@"id"];
-
-    if (user.username)           [record setObject:user.username forKey:@"username"];
-    if (user.globalName)         [record setObject:user.globalName forKey:@"globalName"];
-    if (user.relationshipNickname.length)
-        [record setObject:user.relationshipNickname forKey:@"relationshipNickname"];
-    if (user.avatarID && (id)user.avatarID != [NSNull null])
-        [record setObject:user.avatarID forKey:@"avatar"];
-    if (user.avatarDecorationID && (id)user.avatarDecorationID != [NSNull null])
-        [record setObject:user.avatarDecorationID forKey:@"avatarDecoration"];
-    if (user.biography)          [record setObject:user.biography forKey:@"biography"];
-    if (user.guildNicknames.count)
-        [record setObject:[NSDictionary dictionaryWithDictionary:user.guildNicknames]
-                   forKey:@"guildNicknames"];
-    if (user.guildAvatarIDs.count)
-        [record setObject:[NSDictionary dictionaryWithDictionary:user.guildAvatarIDs]
-                   forKey:@"guildAvatarIDs"];
-    if (user.guildAvatarDecorationIDs.count)
-        [record setObject:[NSDictionary dictionaryWithDictionary:user.guildAvatarDecorationIDs]
-                   forKey:@"guildAvatarDecorationIDs"];
-    if (user.guildRoleIDs.count)
-        [record setObject:[NSDictionary dictionaryWithDictionary:user.guildRoleIDs]
-                   forKey:@"guildRoleIDs"];
-
-    [record setObject:[NSNumber numberWithInteger:user.discriminator]
-               forKey:@"discriminator"];
-    [record setObject:[NSNumber numberWithInteger:user.status]
-               forKey:@"status"];
-    return record;
+    if (!user) return nil;
+    @synchronized(user) {
+        NSString *userID = [user.snowflake copy];
+        if (!userID.length) return nil;
+        NSMutableDictionary *record = [NSMutableDictionary dictionary];
+        [record setObject:userID forKey:@"id"];
+        NSString *username = [user.username copy];
+        NSString *globalName = [user.globalName copy];
+        NSString *nickname = [user.relationshipNickname copy];
+        id avatar = [user.avatarID copy];
+        id decoration = [user.avatarDecorationID copy];
+        NSString *biography = [user.biography copy];
+        if (username) [record setObject:username forKey:@"username"];
+        if (globalName) [record setObject:globalName forKey:@"globalName"];
+        if (nickname.length) [record setObject:nickname forKey:@"relationshipNickname"];
+        if (avatar && avatar != [NSNull null]) [record setObject:avatar forKey:@"avatar"];
+        if (decoration && decoration != [NSNull null]) [record setObject:decoration forKey:@"avatarDecoration"];
+        if (biography) [record setObject:biography forKey:@"biography"];
+        if (user.guildNicknames.count)
+            [record setObject:DCCacheCopyValue(user.guildNicknames) forKey:@"guildNicknames"];
+        if (user.guildAvatarIDs.count)
+            [record setObject:DCCacheCopyValue(user.guildAvatarIDs) forKey:@"guildAvatarIDs"];
+        if (user.guildAvatarDecorationIDs.count)
+            [record setObject:DCCacheCopyValue(user.guildAvatarDecorationIDs) forKey:@"guildAvatarDecorationIDs"];
+        if (user.guildRoleIDs.count)
+            [record setObject:DCCacheCopyValue(user.guildRoleIDs) forKey:@"guildRoleIDs"];
+        [record setObject:@(user.discriminator) forKey:@"discriminator"];
+        [record setObject:@(user.status) forKey:@"status"];
+        return [record copy];
+    }
 }
 
 - (DCUser *)userFromPersistentRecord:(NSDictionary *)record {
@@ -1370,52 +1805,170 @@ static const NSInteger DCUserCacheVersion = 1;
     return user;
 }
 
-- (void)saveUsers:(NSDictionary *)users {
-    if (!users.count) return;
+- (NSDictionary *)userRecordsSnapshot:(NSDictionary *)users {
+    NSMutableDictionary *records = [NSMutableDictionary dictionaryWithCapacity:users.count];
+    for (NSString *snowflake in users) {
+        @autoreleasepool {
+            NSDictionary *record = [self persistentRecordForUser:[users objectForKey:snowflake]];
+            if (record) [records setObject:record forKey:snowflake];
+        }
+    }
+    return [records copy];
+}
 
-    // Capture the dictionary membership now, then build the archive on the
-    // serial cache queue so callers never block on thousands of user records.
-    NSDictionary *snapshot = [NSDictionary dictionaryWithDictionary:users];
+- (NSString *)userCacheDeltaPath {
+    return [[self userCachePath] stringByAppendingString:@".delta"];
+}
+
+- (void)resetUserCacheComparison {
+    self.userCacheComparisonEpoch++;
+    self.lastSavedUserRecords = nil;
+    self.userCacheBaseID = nil;
+    self.userCacheAccountID = nil;
+    self.userCacheChanges = nil;
+    self.userCacheDeltaWrites = 0;
+}
+
+- (BOOL)writeUserRecords:(NSDictionary *)records accountID:(NSString *)accountID {
+    if (!records.count || !accountID.length) return NO;
     NSString *path = [self userCachePath];
+    NSString *deltaPath = [self userCacheDeltaPath];
+    NSFileManager *files = [NSFileManager defaultManager];
+    BOOL retainComparison = [[NSProcessInfo processInfo] physicalMemory] >= (512ULL * 1024ULL * 1024ULL) &&
+        records.count <= 10000;
+    NSDictionary *previous = self.lastSavedUserRecords;
+    BOOL canIncrement = retainComparison && previous && self.userCacheBaseID.length &&
+        [self.userCacheAccountID isEqualToString:accountID] && [files fileExistsAtPath:path] &&
+        (!self.userCacheChanges.count || [files fileExistsAtPath:deltaPath]);
+    CFTimeInterval comparisonStarted = DCPerfNow();
+    NSMutableDictionary *changes = canIncrement ? [self.userCacheChanges mutableCopy] : nil;
+    NSUInteger changed = 0, removed = 0;
+    if (canIncrement) {
+        for (NSString *key in records) {
+            id record = [records objectForKey:key];
+            if (![record isEqual:[previous objectForKey:key]]) {
+                [changes setObject:record forKey:key];
+                changed++;
+            }
+        }
+        for (NSString *key in previous) {
+            if (![records objectForKey:key]) {
+                [changes setObject:[NSNull null] forKey:key];
+                removed++;
+            }
+        }
+    } else {
+        changed = records.count;
+    }
+    BOOL unchanged = canIncrement && !changed && !removed;
+    DCPerfLog(@"CachePerf", @"user comparison %lu users changed=%lu removed=%lu %.3fs%@",
+              (unsigned long)records.count, (unsigned long)changed, (unsigned long)removed,
+              DCPerfNow() - comparisonStarted, unchanged ? @" (skip archive)" : @"");
+    if (unchanged) return YES;
 
+    NSUInteger limit = MIN((NSUInteger)256, MAX((NSUInteger)1, records.count / 5));
+    if (canIncrement && changes.count <= limit && self.userCacheDeltaWrites < 32) {
+        NSDictionary *delta = @{@"version": @1, @"baseID": self.userCacheBaseID, @"changes": changes,
+                                @"writes": @(self.userCacheDeltaWrites + 1)};
+        BOOL success = [self writeDurableArchive:delta path:deltaPath label:@"user delta"];
+        if (success) {
+            self.lastSavedUserRecords = records;
+            self.userCacheChanges = changes;
+            self.userCacheDeltaWrites++;
+        } else {
+            [self resetUserCacheComparison];
+        }
+        DCPerfLog(@"CachePerf", @"user incremental %lu cumulative records / %lu writes success=%d",
+                  (unsigned long)changes.count, (unsigned long)self.userCacheDeltaWrites, success);
+        return success;
+    }
+
+    CFUUIDRef uuid = CFUUIDCreate(kCFAllocatorDefault);
+    NSString *baseID = CFBridgingRelease(CFUUIDCreateString(kCFAllocatorDefault, uuid));
+    CFRelease(uuid);
+    NSDictionary *root = @{@"version": @(DCUserCacheVersion), @"users": records, @"baseID": baseID, @"accountID": accountID};
+    NSString *label = [NSString stringWithFormat:@"user base (%lu users)", (unsigned long)records.count];
+    BOOL success = [self writeDurableArchive:root path:path label:label];
+    [self resetUserCacheComparison];
+    if (success) {
+        // A delta belonging to the old base cannot be applied to the new base.
+        [files removeItemAtPath:deltaPath error:nil];
+        if (retainComparison) {
+            self.lastSavedUserRecords = records;
+            self.userCacheBaseID = baseID;
+            self.userCacheAccountID = accountID;
+            self.userCacheChanges = @{};
+        }
+    }
+    DCPerfLog(@"CachePerf", @"user incremental base rewrite success=%d", success);
+    return success;
+}
+
+- (void)saveGatewayStateWithGuilds:(NSArray *)guilds
+                         userInfo:(DCUserInfo *)userInfo
+                            users:(NSDictionary *)users
+                        sessionID:(NSString *)sessionID
+                        resumeURL:(NSString *)resumeURL
+                         sequence:(NSInteger)sequence
+                       generation:(NSUInteger)generation
+                       completion:(void (^)(BOOL success))completion {
+    CFTimeInterval started = DCPerfNow();
+    NSArray *guildSnapshot = nil;
+    DCUserInfo *infoSnapshot = nil;
+    NSDictionary *userRecords = nil;
+    @try {
+        guildSnapshot = DCCacheGuildSnapshot(guilds);
+        infoSnapshot = DCCacheUserInfoSnapshot(userInfo);
+        CFTimeInterval guildFinished = DCPerfNow();
+        userRecords = [self userRecordsSnapshot:users];
+        DCPerfLog(@"CachePerf", @"gateway snapshot guilds/info %.3fs users %.3fs total %.3fs",
+                  guildFinished - started, DCPerfNow() - guildFinished, DCPerfNow() - started);
+    }
+    @catch (NSException *e) {
+        NSLog(@"[DCCacheManager] Gateway snapshot failed: %@", e);
+        guildSnapshot = nil;
+    }
+    if (!guildSnapshot.count || !infoSnapshot.id.length || !userRecords.count ||
+        !sessionID.length || !resumeURL.length || sequence <= 0) {
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
+        return;
+    }
+    NSString *session = [sessionID copy];
+    NSString *url = [resumeURL copy];
+    NSString *userID = [infoSnapshot.id copy];
+    CFTimeInterval queuedAt = DCPerfNow();
     dispatch_async(self.cacheQueue, ^{
         @autoreleasepool {
-            CFAbsoluteTime diskStart = CFAbsoluteTimeGetCurrent();
-            @try {
-                NSMutableDictionary *records = [NSMutableDictionary dictionaryWithCapacity:snapshot.count];
-                for (NSString *snowflake in snapshot) {
-                    DCUser *user = [snapshot objectForKey:snowflake];
-                    NSDictionary *record = [self persistentRecordForUser:user];
-                    if (record) [records setObject:record forKey:snowflake];
-                }
-
-                NSDictionary *root = @{
-                    @"version" : [NSNumber numberWithInteger:DCUserCacheVersion],
-                    @"users" : records
-                };
-
-                NSData *data = [NSKeyedArchiver archivedDataWithRootObject:root];
-                if (![data writeToFile:path atomically:YES]) {
-                    NSLog(@"[DCCacheManager] User cache save failed writing %@", path);
-                }
-                NSTimeInterval diskTime = CFAbsoluteTimeGetCurrent() - diskStart;
-                if (diskTime >= 0.050) {
-                    NSLog(@"[CachePerf] user disk save %lu users %.3fs",
-                          (unsigned long)snapshot.count, diskTime);
-                }
-            }
-            @catch (NSException *e) {
-                NSLog(@"[DCCacheManager] User cache save failed: %@", e);
-                [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
-            }
+            CFTimeInterval diskStarted = DCPerfNow();
+            BOOL success = [self beginGatewayCacheWriteForGeneration:generation];
+            if (success) success = [self writeGuildRecords:guildSnapshot accountID:userID generation:generation];
+            if (success && generation == [self gatewayCheckpointGeneration])
+                success = [self writeDurableArchive:infoSnapshot path:[self userInfoCachePath] label:@"user info"];
+            else success = NO;
+            if (success && generation == [self gatewayCheckpointGeneration])
+                success = [self writeUserRecords:userRecords accountID:userID];
+            else success = NO;
+            if (success) success = [self writeGatewayCheckpointWithSessionID:session resumeURL:url
+                                                                    sequence:sequence userID:userID generation:generation];
+            DCPerfLog(@"CachePerf", @"gateway persistence queue wait %.3fs disk %.3fs sequence %li success=%d",
+                      diskStarted - queuedAt, DCPerfNow() - diskStarted, (long)sequence, success);
+            if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(success); });
         }
     });
 }
 
 - (NSDictionary *)loadCachedUsers {
+    return [self loadCachedUsersForAccountID:nil];
+}
+
+- (NSDictionary *)loadCachedUsersForAccountID:(NSString *)expectedAccountID {
     NSString *path = [self userCachePath];
     if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return nil;
 
+    NSUInteger generation = [self gatewayCheckpointGeneration];
+    __block NSUInteger comparisonEpoch;
+    dispatch_sync(self.cacheQueue, ^{ comparisonEpoch = self.userCacheComparisonEpoch; });
+    CFTimeInterval started = DCPerfNow();
     @try {
         NSDictionary *root = [NSKeyedUnarchiver unarchiveObjectWithFile:path];
         if (![root isKindOfClass:[NSDictionary class]]) {
@@ -1434,11 +1987,74 @@ static const NSInteger DCUserCacheVersion = 1;
         NSDictionary *records = [root objectForKey:@"users"];
         if (![records isKindOfClass:[NSDictionary class]]) return nil;
 
+        NSString *baseID = [root objectForKey:@"baseID"];
+        NSString *accountID = [root objectForKey:@"accountID"];
+        if (expectedAccountID.length && ![expectedAccountID isEqual:accountID]) return nil;
+        NSDictionary *restoredChanges = @{};
+        NSUInteger restoredWrites = 0;
+        NSString *deltaPath = [self userCacheDeltaPath];
+        if ([baseID isKindOfClass:[NSString class]] && baseID.length &&
+            [[NSFileManager defaultManager] fileExistsAtPath:deltaPath]) {
+            NSDictionary *delta = [NSKeyedUnarchiver unarchiveObjectWithFile:deltaPath];
+            if (![delta isKindOfClass:[NSDictionary class]] ||
+                ![[delta objectForKey:@"baseID"] isKindOfClass:[NSString class]]) {
+                [self invalidateUserCache];
+                return nil;
+            }
+            if ([[delta objectForKey:@"baseID"] isEqualToString:baseID]) {
+                NSDictionary *changes = [delta objectForKey:@"changes"];
+                if (![[delta objectForKey:@"version"] isEqual:@1] ||
+                    ![changes isKindOfClass:[NSDictionary class]]) {
+                    [self invalidateUserCache];
+                    return nil;
+                }
+                NSMutableDictionary *merged = [records mutableCopy];
+                for (NSString *key in changes) {
+                    id record = [changes objectForKey:key];
+                    if (![key isKindOfClass:[NSString class]] ||
+                        (record != [NSNull null] && (![record isKindOfClass:[NSDictionary class]] ||
+                         ![[record objectForKey:@"id"] isEqual:key]))) {
+                        [self invalidateUserCache];
+                        return nil;
+                    }
+                    if (record == [NSNull null]) [merged removeObjectForKey:key];
+                    else [merged setObject:record forKey:key];
+                }
+                records = merged;
+                restoredChanges = changes;
+                NSNumber *writes = [delta objectForKey:@"writes"];
+                restoredWrites = [writes isKindOfClass:[NSNumber class]] &&
+                    [writes integerValue] > 0 && [writes integerValue] <= 32 ? [writes unsignedIntegerValue] : 32;
+                DCPerfLog(@"CachePerf", @"user incremental restored %lu delta records", (unsigned long)changes.count);
+            }
+        }
+
+        CFTimeInterval decoded = DCPerfNow();
         NSMutableDictionary *users = [NSMutableDictionary dictionaryWithCapacity:records.count];
         for (NSString *snowflake in records) {
             DCUser *user = [self userFromPersistentRecord:[records objectForKey:snowflake]];
             if (user) [users setObject:user forKey:user.snowflake];
         }
+        DCPerfLog(@"HydrationPerf", @"user archive %lu records decode %.3fs construct %.3fs", (unsigned long)users.count, decoded - started, DCPerfNow() - decoded);
+        if (users.count == records.count && records.count && records.count <= 10000 &&
+            [[NSProcessInfo processInfo] physicalMemory] >= (512ULL * 1024ULL * 1024ULL) &&
+            [baseID isKindOfClass:[NSString class]] && baseID.length &&
+            [accountID isKindOfClass:[NSString class]] && accountID.length) {
+            NSDictionary *savedRecords = [records copy];
+            dispatch_async(self.cacheQueue, ^{
+                if (generation != [self gatewayCheckpointGeneration] ||
+                    comparisonEpoch != self.userCacheComparisonEpoch || self.lastSavedUserRecords) return;
+                self.lastSavedUserRecords = savedRecords;
+                self.userCacheBaseID = baseID;
+                self.userCacheAccountID = accountID;
+                self.userCacheChanges = restoredChanges;
+                self.userCacheDeltaWrites = restoredWrites;
+                DCPerfLog(@"CachePerf", @"user comparison restored %lu records / %lu cumulative changes / %lu writes",
+                          (unsigned long)savedRecords.count, (unsigned long)restoredChanges.count,
+                          (unsigned long)restoredWrites);
+            });
+        }
+        if (expectedAccountID.length && users.count != records.count) return nil;
         return users;
     }
     @catch (NSException *e) {
@@ -1449,11 +2065,14 @@ static const NSInteger DCUserCacheVersion = 1;
 }
 
 - (void)invalidateUserCache {
+    [self invalidateGatewayCheckpoint];
     NSString *path = [self userCachePath];
     // Serialize invalidation behind any queued save so logout cannot leave a
     // just-written cache file behind.
     dispatch_sync(self.cacheQueue, ^{
+        [self resetUserCacheComparison];
         [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        [[NSFileManager defaultManager] removeItemAtPath:[self userCacheDeltaPath] error:nil];
     });
 }
 
@@ -1468,14 +2087,21 @@ static const NSInteger DCUserCacheVersion = 1;
 
 - (void)saveUserInfo:(DCUserInfo *)userInfo {
     if (!userInfo) return;
-    NSString *path = [self userInfoCachePath];
+    NSUInteger generation = [self gatewayCheckpointGeneration];
+    DCUserInfo *snapshot = nil;
     @try {
-        [NSKeyedArchiver archiveRootObject:userInfo toFile:path];
+        snapshot = DCCacheUserInfoSnapshot(userInfo);
     }
     @catch (NSException *e) {
-        NSLog(@"[DCCacheManager] UserInfo cache save failed: %@", e);
-        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        NSLog(@"[DCCacheManager] User info snapshot failed: %@", e);
+        return;
     }
+    dispatch_async(self.cacheQueue, ^{
+        @autoreleasepool {
+            if ([self beginGatewayCacheWriteForGeneration:generation])
+                [self writeDurableArchive:snapshot path:[self userInfoCachePath] label:@"user info"];
+        }
+    });
 }
 
 - (DCUserInfo *)loadCachedUserInfo {
@@ -1492,7 +2118,10 @@ static const NSInteger DCUserCacheVersion = 1;
 }
 
 - (void)invalidateUserInfoCache {
+    [self invalidateGatewayCheckpoint];
     NSString *path = [self userInfoCachePath];
-    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    dispatch_sync(self.cacheQueue, ^{
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    });
 }
 @end

@@ -16,16 +16,13 @@
 @property (assign, nonatomic) NSUInteger reconnectGeneration;
 @property (assign, nonatomic) NSTimeInterval heartbeatInterval;
 
-@property (assign, nonatomic) BOOL canIdentify;
-
-@property (assign, nonatomic) NSInteger sequenceNumber;
+@property (assign, atomic) NSInteger sequenceNumber;
 @property (assign, nonatomic) NSInteger persistedSequenceNumber;
-@property (strong, nonatomic) NSString *sessionId;
-@property (strong, nonatomic) NSString *resumeGatewayURL;
+@property (strong, atomic) NSString *sessionId;
+@property (strong, atomic) NSString *resumeGatewayURL;
 
 @property (assign, nonatomic) BOOL isReconnecting;
 @property (assign, nonatomic) NSInteger reconnectAttempts;
-@property (strong, nonatomic) NSTimer *cooldownTimer;
 @property (strong, nonatomic) UIAlertView *alertView;
 @property (assign, nonatomic) BOOL oldMode;
 // Users whose presence was supplied by the live Gateway in this process.
@@ -41,7 +38,8 @@
 // one private helper calls another defined later in the implementation file.
 - (DCGuild *)guildWithSnowflake:(NSString *)guildID;
 - (DCGuild *)privateGuild;
-- (DCGuild *)reconcilePrivateChannelsFromReady:(NSArray *)privateChannels;
+- (DCGuild *)reconcilePrivateChannelsFromReady:(NSArray *)privateChannels
+                         earlyCreatedChannels:(NSSet *)earlyCreatedChannels;
 - (void)mergeGuildCreateSnapshot:(NSDictionary *)d intoGuild:(DCGuild *)guild;
 - (DCChannel *)channelInGuild:(DCGuild *)guild withSnowflake:(NSString *)channelID;
 - (void)ensureChannel:(DCChannel *)channel

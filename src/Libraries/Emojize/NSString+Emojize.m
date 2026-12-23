@@ -24,6 +24,17 @@ static NSDictionary *DCEmojizeLookup(void) {
     static dispatch_once_t onceToken;
     static NSDictionary *lookup = nil;
     dispatch_once(&onceToken, ^{
+        CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
+        NSString *path = [[NSBundle mainBundle] pathForResource:@"emoji-shortcodes"
+                                                        ofType:@"plist"];
+        NSDictionary *bundledLookup = path ? [NSDictionary dictionaryWithContentsOfFile:path] : nil;
+        if (bundledLookup.count) {
+            lookup = bundledLookup;
+            NSLog(@"[EmojizePerf] bundled lookup %lu aliases %.1fms", (unsigned long)lookup.count,
+                  (CFAbsoluteTimeGetCurrent() - started) * 1000.0);
+            return;
+        }
+
         NSMutableDictionary *flat = [NSMutableDictionary dictionary];
         NSDictionary *aliases = [NSString emojiAliases];
         for (NSString *type in aliases) {
@@ -43,6 +54,8 @@ static NSDictionary *DCEmojizeLookup(void) {
             }
         }
         lookup = [flat copy];
+        NSLog(@"[EmojizePerf] JSON fallback %lu aliases %.1fms", (unsigned long)lookup.count,
+              (CFAbsoluteTimeGetCurrent() - started) * 1000.0);
     });
     return lookup;
 }

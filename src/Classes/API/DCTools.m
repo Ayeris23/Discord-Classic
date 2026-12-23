@@ -1,3 +1,4 @@
+#import "DCEmojiStore.h"
 //
 //  DCWebImageOperations.m
 //  Discord Classic
@@ -25,6 +26,7 @@
 #import "NSString+Emojize.h"
 #import "QuickLook/QuickLook.h"
 #import "SDWebImageManager.h"
+#import "SDImageCache.h"
 #include "TSMarkdownParser.h"
 #import "DCMarkdownParser.h"
 #import "DCFontManager.h"
@@ -784,114 +786,156 @@ static NSString *DCPrettyTimestampForDate(NSDate *date) {
     return user;
 }
 
+static NSUInteger DCDefaultAvatarIndex(DCUser *user) {
+    return user.discriminator == 0
+        ? (NSUInteger)(([user.snowflake longLongValue] >> 22) % 6)
+        : (NSUInteger)(user.discriminator % 5);
+}
+
+static NSString *DCGlobalAvatarCacheKey(DCUser *user, CGFloat scale) {
+    NSString *avatarID = DCGuildAvatarStringValue(user.avatarID);
+    NSString *decorationID = DCGuildAvatarStringValue(user.avatarDecorationID);
+    NSString *base = avatarID.length
+        ? [NSString stringWithFormat:@"%@/%@", user.snowflake, avatarID]
+        : [NSString stringWithFormat:@"default/%lu", (unsigned long)DCDefaultAvatarIndex(user)];
+    return [NSString stringWithFormat:@"dc-avatar/chat/%g/%@/%@", scale, base, decorationID ?: @"-"];
+}
+
+static dispatch_queue_t DCGlobalAvatarRenderQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("com.discordclassic.avatar-render", DISPATCH_QUEUE_SERIAL);
+        dispatch_set_target_queue(queue, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0));
+    });
+    return queue;
+}
+
+static NSURL *DCGlobalAvatarURL(DCUser *user, NSString *avatarID) {
+    return [NSURL URLWithString:[NSString stringWithFormat:
+        @"https://cdn.discordapp.com/avatars/%@/%@.png?size=80", user.snowflake, avatarID]];
+}
+
+static void DCNotifyAvatarUpdated(DCUser *user) {
+    static NSMutableSet *pendingUsers;
+    if (!pendingUsers) pendingUsers = [NSMutableSet new];
+    if ([pendingUsers containsObject:user]) return;
+    [pendingUsers addObject:user];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [pendingUsers removeObject:user];
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"USER AVATAR UPDATED" object:user];
+    });
+}
+
 + (void)getUserAvatar:(DCUser *)user {
-    @autoreleasepool {
-        // Bail if already downloading
-        if (user.profileImage && user.profileImage.size.width == 0) {
-            return; // placeholder is set, download already in flight
-        }
-        
-        user.profileImage     = [UIImage new];
-        user.avatarDecoration = [UIImage new];
-
-        if (!user.avatarID || (NSNull *)user.avatarID == [NSNull null]) {
-            int selector = 0;
-            if (user.discriminator == 0) {
-                NSNumber *longId = @([user.snowflake longLongValue]);
-                selector = ([longId longLongValue] >> 22) % 6;
-            } else {
-                selector = user.discriminator % 5;
-            }
-            user.profileImage = [DCContentManager processedIcon:[DCUser defaultAvatars][selector] context:DCAssetContextChat];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [NSNotificationCenter.defaultCenter
-                    postNotificationName:@"RELOAD USER DATA"
-                                  object:user];
-            });
-            return;
-        }
-
-        NSString *requestedAvatarID = [user.avatarID copy];
-        SDWebImageManager *manager = [SDWebImageManager sharedManager];
-        NSURL *avatarURL = [NSURL URLWithString:[NSString stringWithFormat:
-            @"https://cdn.discordapp.com/avatars/%@/%@.png?size=80",
-            user.snowflake, requestedAvatarID]];
-
-        [manager downloadImageWithURL:avatarURL
-                              options:SDWebImageRetryFailed
-                             progress:nil
-                            completed:^(UIImage *retrievedImage, NSError *error, SDImageCacheType cacheType, BOOL finished, NSURL *imageURL) {
-                                @autoreleasepool {
-                                    if (![user.avatarID isEqualToString:requestedAvatarID]) return;
-                                    if (!retrievedImage || !finished) {
-                                        int selector = 0;
-                                        if (user.discriminator == 0) {
-                                            NSNumber *longId = @([user.snowflake longLongValue]);
-                                            selector = ([longId longLongValue] >> 22) % 6;
-                                        } else {
-                                            selector = user.discriminator % 5;
-                                        }
-                                        user.profileImage = [DCContentManager processedIcon:[DCUser defaultAvatars][selector] context:DCAssetContextChat];
-                                        dispatch_async(dispatch_get_main_queue(), ^{
-                                            [NSNotificationCenter.defaultCenter
-                                                postNotificationName:@"RELOAD USER DATA"
-                                                              object:user];
-                                        });
-                                        return;
-                                    }
-
-                                    // Process avatar — if decoration is already loaded, composite now
-                                    // Otherwise just round and store, decoration will composite when it arrives
-                                    if (user.avatarDecoration && [user.avatarDecoration isKindOfClass:[UIImage class]]
-                                        && user.avatarDecoration.size.width > 0) {
-                                        user.rawProfileImage = retrievedImage;
-                                        user.profileImage = [DCContentManager processedAvatarForUser:user context:DCAssetContextChat];
-                                    } else {
-                                        // avatar completion block — store raw, then process
-                                        user.rawProfileImage = retrievedImage;
-                                        user.profileImage = [DCContentManager processedAvatarForUser:user context:DCAssetContextChat];
-                                    }
-
-                                    dispatch_async(dispatch_get_main_queue(), ^{
-                                        [NSNotificationCenter.defaultCenter
-                                            postNotificationName:@"RELOAD USER DATA"
-                                                          object:user];
-                                    });
-                                }
-                            }];
-
-        if (!user.avatarDecorationID || (NSNull *)user.avatarDecorationID == [NSNull null]) {
-            return;
-        }
-
-        NSString *requestedDecorationID = [user.avatarDecorationID copy];
-        NSURL *avatarDecorationURL = [NSURL URLWithString:[NSString stringWithFormat:
-            @"https://cdn.discordapp.com/avatar-decoration-presets/%@.png?size=96&passthrough=false",
-            requestedDecorationID]];
-
-        [manager downloadImageWithURL:avatarDecorationURL
-                              options:SDWebImageRetryFailed
-                             progress:nil
-                            completed:^(UIImage *retrievedImage, NSError *error, SDImageCacheType cacheType, BOOL finished, NSURL *imageURL) {
-                                if (![user.avatarDecorationID isEqualToString:requestedDecorationID]) return;
-                                if (!retrievedImage || !finished) {
-                                    NSLog(@"Failed to download avatar decoration: %@", error);
-                                    return;
-                                }
-                                user.avatarDecoration = retrievedImage;
-                                // Only recomposite if the base avatar has already arrived
-                                // If not, the avatar completion block will composite both when it finishes
-                                if (!user.rawProfileImage || user.rawProfileImage.size.width == 0) {
-                                    return;
-                                }
-                                user.profileImage = [DCContentManager processedAvatarForUser:user context:DCAssetContextChat];
-                                dispatch_async(dispatch_get_main_queue(), ^{
-                                    [NSNotificationCenter.defaultCenter
-                                        postNotificationName:@"RELOAD USER DATA"
-                                                      object:user];
-                                });
-                            }];
+    if (!user) return;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self getUserAvatar:user]; });
+        return;
     }
+    if (user.profileImage) return;
+
+    UIImage *placeholder = [UIImage new];
+    user.profileImage = placeholder;
+    CGFloat scale = [UIScreen mainScreen].scale;
+    NSString *cacheKey = DCGlobalAvatarCacheKey(user, scale);
+    NSString *avatarID = [DCGuildAvatarStringValue(user.avatarID) copy];
+    NSString *decorationID = [DCGuildAvatarStringValue(user.avatarDecorationID) copy];
+    UIImage *defaultAvatar = [[DCUser defaultAvatars] objectAtIndex:DCDefaultAvatarIndex(user)];
+    SDImageCache *cache = [SDImageCache sharedImageCache];
+    BOOL (^isCurrent)(void) = ^BOOL {
+        return user.profileImage == placeholder &&
+            [DCGlobalAvatarCacheKey(user, scale) isEqualToString:cacheKey];
+    };
+    void (^publish)(UIImage *) = ^(UIImage *image) {
+        if (!isCurrent()) return;
+        user.profileImage = image;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (user.profileImage == image && [DCGlobalAvatarCacheKey(user, scale) isEqualToString:cacheKey])
+                DCNotifyAvatarUpdated(user);
+        });
+    };
+
+    [cache queryDiskCacheForKey:cacheKey done:^(UIImage *cached, SDImageCacheType cacheType) {
+        if (!isCurrent()) return;
+        if (cached.CGImage && CGImageGetWidth(cached.CGImage) == (size_t)(46 * scale) &&
+            CGImageGetHeight(cached.CGImage) == (size_t)(46 * scale)) {
+            UIImage *image = cached.scale == scale ? cached :
+                [UIImage imageWithCGImage:cached.CGImage scale:scale orientation:UIImageOrientationUp];
+            publish(image);
+            return;
+        }
+
+        __block UIImage *raw = user.rawProfileImage.size.width > 0 ? user.rawProfileImage : nil;
+        __block UIImage *decoration = user.avatarDecoration.size.width > 0 ? user.avatarDecoration : nil;
+        if (!avatarID.length) raw = defaultAvatar;
+        SDWebImageManager *manager = [SDWebImageManager sharedManager];
+        dispatch_group_t group = dispatch_group_create();
+        if (!raw && avatarID.length) {
+            dispatch_group_enter(group);
+            [manager downloadImageWithURL:DCGlobalAvatarURL(user, avatarID)
+                                  options:SDWebImageRetryFailed progress:nil
+                                completed:^(UIImage *image, NSError *error, SDImageCacheType type, BOOL finished, NSURL *url) {
+                if (!finished) return;
+                raw = image;
+                dispatch_group_leave(group);
+            }];
+        }
+        if (!decoration && decorationID.length) {
+            NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:
+                @"https://cdn.discordapp.com/avatar-decoration-presets/%@.png?size=96&passthrough=false", decorationID]];
+            dispatch_group_enter(group);
+            [manager downloadImageWithURL:url options:SDWebImageRetryFailed progress:nil
+                                completed:^(UIImage *image, NSError *error, SDImageCacheType type, BOOL finished, NSURL *url) {
+                if (!finished) return;
+                decoration = image;
+                dispatch_group_leave(group);
+            }];
+        }
+        dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+            if (!isCurrent()) return;
+            user.rawProfileImage = raw;
+            user.avatarDecoration = decoration;
+            UIImage *source = raw ?: defaultAvatar;
+            UIImage *overlay = decoration;
+            BOOL complete = raw != nil && (!decorationID.length || overlay != nil);
+            dispatch_async(DCGlobalAvatarRenderQueue(), ^{
+                @autoreleasepool {
+                    UIImage *image = complete ? [cache imageFromMemoryCacheForKey:cacheKey] : nil;
+                    if (!image) {
+                        image = [DCContentManager processedAvatarImage:source decoration:overlay context:DCAssetContextChat];
+                        if (image && complete) [cache storeImage:image forKey:cacheKey toDisk:YES];
+                    }
+                    if (image.CGImage && image.scale != scale)
+                        image = [UIImage imageWithCGImage:image.CGImage scale:scale orientation:UIImageOrientationUp];
+                    dispatch_async(dispatch_get_main_queue(), ^{ publish(image); });
+                }
+            });
+        });
+    }];
+}
+
++ (void)getRawUserAvatar:(DCUser *)user {
+    if (!user || user.rawProfileImage) return;
+    NSString *avatarID = [DCGuildAvatarStringValue(user.avatarID) copy];
+    if (!avatarID.length) {
+        user.rawProfileImage = [[DCUser defaultAvatars] objectAtIndex:DCDefaultAvatarIndex(user)];
+        return;
+    }
+    UIImage *placeholder = [UIImage new];
+    user.rawProfileImage = placeholder;
+    [[SDWebImageManager sharedManager] downloadImageWithURL:DCGlobalAvatarURL(user, avatarID)
+        options:SDWebImageRetryFailed progress:nil
+        completed:^(UIImage *image, NSError *error, SDImageCacheType type, BOOL finished, NSURL *url) {
+            if (!finished || user.rawProfileImage != placeholder ||
+                ![user.avatarID isEqualToString:avatarID]) return;
+            if (!image) return;
+            user.rawProfileImage = image;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (user.rawProfileImage == image)
+                    DCNotifyAvatarUpdated(user);
+            });
+        }];
 }
 
 
@@ -1060,9 +1104,7 @@ static NSString *DCPrettyTimestampForDate(NSDate *date) {
             }
 
             dispatch_async(dispatch_get_main_queue(), ^{
-                [NSNotificationCenter.defaultCenter
-                    postNotificationName:@"RELOAD USER DATA"
-                                  object:user];
+                DCNotifyAvatarUpdated(user);
             });
         }
     });
@@ -2388,13 +2430,8 @@ static void DCFillMissingUserFieldsFromJSON(DCUser *user, NSDictionary *jsonUser
     newGuild.userRoles = NSMutableArray.new;
     newGuild.roles = NSMutableDictionary.new;
     newGuild.members = NSMutableArray.new;
-    newGuild.emojis = NSMutableDictionary.new;
-
-    // Get emojis
-    for (NSDictionary *emoji in [jsonGuild objectForKey:@"emojis"]) {
-        [newGuild.emojis setObject:[DCTools convertJsonEmoji:emoji cache:true]
-                            forKey:[emoji objectForKey:@"id"]];
-    }
+    NSArray *rawEmojis = [jsonGuild objectForKey:@"emojis"];
+    if ([rawEmojis isKindOfClass:[NSArray class]]) newGuild.emojiStore = [DCEmojiStore storeWithJSON:rawEmojis];
 
     // Get @everyone role
     for (NSDictionary *guildRole in [jsonGuild objectForKey:@"roles"]) {
@@ -2729,11 +2766,7 @@ static void DCFillMissingUserFieldsFromJSON(DCUser *user, NSDictionary *jsonUser
             NSString *emojiName = [messageString substringWithRange:[embeddedMention rangeAtIndex:1]];
             DCEmoji *emoji      = nil;
             if (guild) {
-                emoji = [guild.emojis.allValues
-                            filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(DCEmoji *obj, NSDictionary *bindings) {
-                                return [obj.name isEqualToString:emojiName];
-                            }]]
-                            .firstObject;
+                emoji = [guild.emojiStore emojiNamed:emojiName];
             }
             if (!emoji) {
                 __block DCEmoji *foundEmoji = nil;
@@ -2743,7 +2776,7 @@ static void DCFillMissingUserFieldsFromJSON(DCUser *user, NSDictionary *jsonUser
                             return [obj.name isEqualToString:emojiName];
                         }]].firstObject;
                 });
-                emoji = foundEmoji;
+                emoji = foundEmoji ?: [DCServerCommunicator.sharedInstance cachedEmojiNamed:emojiName];
             }
             if (emoji) {
                 NSString *replacement = [NSString stringWithFormat:@"<%@:%@:%@>",

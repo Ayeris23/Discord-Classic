@@ -19,4 +19,6 @@
 
 - (NSString*)description;
 
+- (id)metadataRevision;
+- (void)restoreMetadataRevision:(id)revision;
 @end
