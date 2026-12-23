@@ -1063,8 +1063,8 @@ static dispatch_queue_t channel_send_queue;
         [NSURLConnection sendSynchronousRequest:urlRequest
                               returningResponse:&responseCode
                                           error:&error];
-        /*[UIApplication sharedApplication].networkActivityIndicatorVisible =
-         * NO;*/
+        DCPerfLog(@"ActivityPerf", @"read ACK HTTP status=%ld error=%ld",
+                  (long)responseCode.statusCode, (long)error.code);
     });
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.snowflake.length) {

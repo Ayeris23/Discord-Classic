@@ -12,6 +12,7 @@
 #include "DCServerCommunicator.h"
 #include <malloc/malloc.h>
 #include <objc/NSObjCRuntime.h>
+#import <objc/runtime.h>
 #import "DCServerCommunicator+Internal.h"
 #include "DCUser.h"
 #import <sys/utsname.h>
@@ -37,6 +38,63 @@
  * lock keeps lookups synchronous with writes without introducing a dispatch
  * barrier backlog. */
 static pthread_rwlock_t DCUserRegistryLock = PTHREAD_RWLOCK_INITIALIZER;
+
+#ifdef DEBUG
+static CFRunLoopObserverRef DCReadyRunLoopObserver = NULL;
+static CFTimeInterval DCReadyRunLoopActiveSince = 0;
+static NSUInteger DCReadyRunLoopTraceGeneration = 0;
+
+static void DCReadyStopRunLoopTrace(void) {
+    if (!DCReadyRunLoopObserver) return;
+    CFRunLoopRemoveObserver(CFRunLoopGetMain(), DCReadyRunLoopObserver, kCFRunLoopCommonModes);
+    CFRelease(DCReadyRunLoopObserver);
+    DCReadyRunLoopObserver = NULL;
+    DCReadyRunLoopActiveSince = 0;
+}
+
+static void DCReadyRunLoopActivity(CFRunLoopObserverRef observer,
+                                  CFRunLoopActivity activity, void *info) {
+    if (!DCConsoleLoggingEnabled()) {
+        DCReadyRunLoopActiveSince = 0;
+        return;
+    }
+    CFTimeInterval now = DCPerfNow();
+    if (activity == kCFRunLoopEntry || activity == kCFRunLoopAfterWaiting) {
+        DCReadyRunLoopActiveSince = now;
+    } else if (activity == kCFRunLoopBeforeWaiting || activity == kCFRunLoopExit) {
+        CFTimeInterval started = DCReadyRunLoopActiveSince;
+        DCReadyRunLoopActiveSince = 0;
+        if (started > 0 && now - started >= 0.050)
+            DCPerfLog(@"ReadyStall", @"main run loop active %.1fms", (now - started) * 1000.0);
+    }
+}
+
+static void DCReadyStartRunLoopTrace(void) {
+    DCReadyStopRunLoopTrace();
+    NSUInteger generation = ++DCReadyRunLoopTraceGeneration;
+    if (!DCConsoleLoggingEnabled()) return;
+    DCReadyRunLoopObserver = CFRunLoopObserverCreate(kCFAllocatorDefault,
+        kCFRunLoopEntry | kCFRunLoopAfterWaiting | kCFRunLoopBeforeWaiting | kCFRunLoopExit,
+        true, 0, DCReadyRunLoopActivity, NULL);
+    if (!DCReadyRunLoopObserver) return;
+    DCReadyRunLoopActiveSince = 0;
+    CFRunLoopAddObserver(CFRunLoopGetMain(), DCReadyRunLoopObserver, kCFRunLoopCommonModes);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (generation == DCReadyRunLoopTraceGeneration) DCReadyStopRunLoopTrace();
+    });
+}
+
+static void DCReadyFinishRunLoopTrace(void) {
+    if (!DCReadyRunLoopObserver) return;
+    NSUInteger generation = DCReadyRunLoopTraceGeneration;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (generation == DCReadyRunLoopTraceGeneration) DCReadyStopRunLoopTrace();
+    });
+}
+#endif
+
 
 static NSString *DCGuildMemberResolutionKey(NSString *guildID, NSString *userID) {
     if (![guildID isKindOfClass:[NSString class]] || guildID.length == 0 ||
@@ -174,7 +232,8 @@ typedef struct {
 } DCReadyGuildReconcilePerf;
 
 @interface DCServerCommunicator ()
-@property (nonatomic, assign) BOOL hasImportedReadStateThisProcess;
+@property (nonatomic, strong) NSMutableSet *pendingActivityNotifications;
+@property (nonatomic, assign) BOOL hasValidatedReadStateBaseline;
 @property (nonatomic, assign) NSUInteger readyCommitGeneration;
 @property (atomic, copy) NSDictionary *readyRelationshipNicknames;
 @property (nonatomic, assign) BOOL cachedUserHydrationComplete;
@@ -236,7 +295,7 @@ typedef struct {
 - (DCReadyUserCommit *)readyUserCommitFromJSON:(NSDictionary *)jsonUser;
 - (DCUser *)applyReadyUserCommit:(DCReadyUserCommit *)commit;
 - (NSDictionary *)prepareReadyCommitHints:(NSDictionary *)d cachedOverwrites:(NSDictionary *)cachedOverwrites;
-- (NSDictionary *)publishEarlyReadyActivity:(NSDictionary *)d;
+- (void)publishEarlyReadyActivity:(NSDictionary *)d socket:(WSWebSocket *)socket completion:(void (^)(NSDictionary *))completion;
 - (void)applyReadyReadState:(NSDictionary *)readstate toChannel:(DCChannel *)channel;
 - (void)handleReadyWithData:(NSDictionary *)d
               preparedHints:(NSDictionary *)preparedHints
@@ -855,22 +914,22 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     // Bulk maps are owned by the thread that opened the reconciliation pass.
     if (readyBulkCacheThread) return;
 
-    NSDictionary *users = nil;
-    __block NSDictionary *roles = nil;
-    __block NSDictionary *emojis = nil;
+    NSMutableDictionary *users = nil;
+    __block NSMutableDictionary *roles = nil;
+    __block NSMutableDictionary *emojis = nil;
 
     pthread_rwlock_rdlock(&DCUserRegistryLock);
-    users = [NSDictionary dictionaryWithDictionary:self.loadedUsers ?: @{}];
+    users = [self.loadedUsers mutableCopy] ?: [NSMutableDictionary dictionary];
     pthread_rwlock_unlock(&DCUserRegistryLock);
 
     dispatch_sync(self.accessQueue, ^{
-        roles = [NSDictionary dictionaryWithDictionary:self.loadedRoles ?: @{}];
-        emojis = [NSDictionary dictionaryWithDictionary:self.loadedEmojis ?: @{}];
+        roles = [self.loadedRoles mutableCopy] ?: [NSMutableDictionary dictionary];
+        emojis = [self.loadedEmojis mutableCopy] ?: [NSMutableDictionary dictionary];
     });
 
-    readyBulkUsers = [users mutableCopy];
-    readyBulkRoles = [roles mutableCopy];
-    readyBulkEmojis = [emojis mutableCopy];
+    readyBulkUsers = users;
+    readyBulkRoles = roles;
+    readyBulkEmojis = emojis;
     readyBulkCacheThread = [NSThread currentThread];
 }
 
@@ -2003,7 +2062,7 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     [channel refreshUnreadState];
 }
 
-- (NSDictionary *)publishEarlyReadyActivity:(NSDictionary *)d {
+- (void)publishEarlyReadyActivity:(NSDictionary *)d socket:(WSWebSocket *)socket completion:(void (^)(NSDictionary *))completion {
     NSAssert([NSThread isMainThread], @"READY activity must be committed on main");
     CFTimeInterval started = DCPerfNow();
     id accountID = [d valueForKeyPath:@"user.id"];
@@ -2013,7 +2072,8 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
         ![accountID isEqual:self.currentUserInfo.id] ||
         !self.guilds.count || !self.channels.count || self.oldMode) {
         DCPerfLog(@"ActivityPerf", @"READY early activity skipped (no matching cached account or legacy interface)");
-        return nil;
+        completion(nil);
+        return;
     }
 
     NSMutableSet *changedIDs = [NSMutableSet set];
@@ -2023,7 +2083,7 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     DCGuild *privateGuild = [self privateGuild];
     __block BOOL privateOrderChanged = NO;
     __block NSUInteger latestChanges = 0;
-    NSUInteger readChanges = 0;
+    __block NSUInteger readChanges = 0;
     void (^recordChange)(DCChannel *) = ^(DCChannel *channel) {
         if (channel.snowflake.length) [changedIDs addObject:channel.snowflake];
         if (channel.parentGuild) [affectedGuilds addObject:channel.parentGuild];
@@ -2042,9 +2102,23 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     };
 
     NSArray *privateChannels = [d objectForKey:@"private_channels"];
-    NSMutableDictionary *readyUsersByID = nil;
-    if (privateGuild && [privateChannels isKindOfClass:[NSArray class]]) {
-        for (NSDictionary *payload in privateChannels) {
+    __block NSMutableDictionary *readyUsersByID = nil;
+    NSArray *guildActivity = [d objectForKey:@"early_guild_activity"];
+    NSArray *readStates = [d objectForKey:@"read_state"];
+    if (![privateChannels isKindOfClass:[NSArray class]] || !privateGuild) privateChannels = nil;
+    if (![readStates isKindOfClass:[NSArray class]]) readStates = nil;
+    __block NSUInteger privateIndex = 0, activityIndex = 0, readIndex = 0, affectedIndex = 0;
+    __block NSArray *affectedSnapshot = nil;
+    __block BOOL sorted = NO;
+    __block CFTimeInterval active = 0;
+    NSUInteger generation = self.readyCommitGeneration;
+    __block __weak void (^weakAdvance)(void) = nil;
+    void (^advance)(void) = [^{
+        if (generation != self.readyCommitGeneration || ![self isCurrentGatewaySocket:socket] || !self.gatewayDispatchesAllowed) { completion(nil); return; }
+        CFTimeInterval sliceStarted = DCPerfNow();
+
+    while (privateIndex < privateChannels.count && DCPerfNow() - sliceStarted < 0.008) {
+            NSDictionary *payload = [privateChannels objectAtIndex:privateIndex++];
             if (![payload isKindOfClass:[NSDictionary class]]) continue;
             NSString *channelID = [payload objectForKey:@"id"];
             if (![channelID isKindOfClass:[NSString class]] || !channelID.length) continue;
@@ -2096,32 +2170,17 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
             recordChange(channel);
             privateOrderChanged = YES;
             [newPrivateChannels addObject:channel];
-        }
     }
 
-    id guildPayloads = [d objectForKey:@"guilds"];
-    if ([guildPayloads isKindOfClass:[NSArray class]]) {
-        for (NSDictionary *guildPayload in guildPayloads) {
-            if (![guildPayload isKindOfClass:[NSDictionary class]]) continue;
-            NSString *guildID = [guildPayload objectForKey:@"id"];
-            if (![guildID isKindOfClass:[NSString class]] || !guildID.length) continue;
-            for (NSString *key in @[@"channels", @"threads"]) {
-                id payloads = [guildPayload objectForKey:key];
-                if (![payloads isKindOfClass:[NSArray class]]) continue;
-                for (NSDictionary *payload in payloads) {
-                    if (![payload isKindOfClass:[NSDictionary class]]) continue;
-                    id channelID = [payload objectForKey:@"id"];
-                    if (![channelID isKindOfClass:[NSString class]]) continue;
-                    DCChannel *channel = [self.channels objectForKey:channelID];
-                    if ([channel.parentGuild.snowflake isEqualToString:guildID]) applyLatest(payload, channel);
-                }
-            }
-        }
+    while (privateIndex == privateChannels.count && activityIndex < guildActivity.count && DCPerfNow() - sliceStarted < 0.008) {
+        NSArray *entry = [guildActivity objectAtIndex:activityIndex++];
+        DCChannel *channel = [self.channels objectForKey:[entry objectAtIndex:1]];
+        if ([channel.parentGuild.snowflake isEqualToString:[entry objectAtIndex:0]])
+            applyLatest([entry objectAtIndex:2], channel);
     }
 
-    id readStates = [d objectForKey:@"read_state"];
-    if ([readStates isKindOfClass:[NSArray class]]) {
-        for (NSDictionary *readState in readStates) {
+    while (privateIndex == privateChannels.count && activityIndex == guildActivity.count && readIndex < readStates.count && DCPerfNow() - sliceStarted < 0.008) {
+            NSDictionary *readState = [readStates objectAtIndex:readIndex++];
             if (![readState isKindOfClass:[NSDictionary class]]) continue;
             id channelID = [readState objectForKey:@"id"];
             if (![channelID isKindOfClass:[NSString class]]) continue;
@@ -2135,19 +2194,38 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
             if (DCCompareMessageIDs(oldReadID, channel.lastReadMessageId) != NSOrderedSame ||
                 oldMentions != channel.mentionCount) readChanges++;
             if (oldUnread != channel.unread || oldMentions != channel.mentionCount) recordChange(channel);
-        }
     }
-
-    if (privateOrderChanged) [self resortChannelsForGuild:privateGuild];
-    for (DCGuild *guild in affectedGuilds) [guild checkIfRead];
+    BOOL imported = privateIndex == privateChannels.count && activityIndex == guildActivity.count && readIndex == readStates.count;
+    if (imported && !sorted && DCPerfNow() - sliceStarted < 0.008) {
+        if (privateOrderChanged) [self resortChannelsForGuild:privateGuild];
+        affectedSnapshot = [affectedGuilds allObjects];
+        sorted = YES;
+    }
+    while (sorted && affectedIndex < affectedSnapshot.count && DCPerfNow() - sliceStarted < 0.008) {
+        [[affectedSnapshot objectAtIndex:affectedIndex++] checkIfRead];
+    }
+    CFTimeInterval elapsed = DCPerfNow() - sliceStarted;
+    active += elapsed;
+    if (elapsed >= 0.050) DCPerfLog(@"ReadyStall", @"early activity slice %.1fms", elapsed * 1000.0);
+    if (!sorted || affectedIndex < affectedSnapshot.count) {
+        void (^continuation)(void) = weakAdvance;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.008 * NSEC_PER_SEC)), dispatch_get_main_queue(), continuation);
+        return;
+    }
     DCPerfLog(@"ActivityPerf", @"READY early activity %.3fs latest=%lu read=%lu newDMs=%lu changedChannels=%lu guilds=%lu",
               DCPerfNow() - started, (unsigned long)latestChanges, (unsigned long)readChanges,
               (unsigned long)newPrivateChannels.count, (unsigned long)changedIDs.count, (unsigned long)affectedGuilds.count);
+    CFTimeInterval notifyStarted = DCPerfNow();
     if (changedIDs.count) {
         [NSNotificationCenter.defaultCenter postNotificationName:@"READY ACTIVITY" object:self
                                                        userInfo:@{@"channelIds": [changedIDs allObjects]}];
     }
-    return @{@"read_channels": importedReadChannels, @"new_private_channels": newPrivateChannels};
+    DCPerfLog(@"ReadyStall", @"early activity notification %.1fms", (DCPerfNow() - notifyStarted) * 1000.0);
+    DCPerfLog(@"ReadyStall", @"early activity slices active %.3fs elapsed %.3fs", active, DCPerfNow() - started);
+    completion(@{@"read_channels": importedReadChannels, @"new_private_channels": newPrivateChannels});
+    } copy];
+    weakAdvance = advance;
+    advance();
 }
 
 - (void)handleReadyWithData:(NSDictionary *)d
@@ -2216,6 +2294,7 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     // Bulk mode keeps READY's canonical entity traffic local instead of paying
     // a synchronized Discord::Data::Access round-trip for every object.
     [self beginReadyBulkEntityCache];
+    DCPerfLog(@"ReadyStall", @"initial setup/bulk %.1fms", (CFAbsoluteTimeGetCurrent() - readyStarted) * 1000.0);
 
     CFAbsoluteTime readyUsersStarted = CFAbsoluteTimeGetCurrent();
     NSArray *relationships = [d objectForKey:@"relationships"];
@@ -2290,8 +2369,12 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     // user payload. Clear removed nicknames before reconciling DM names.
     NSDictionary *nicknames = self.readyRelationshipNicknames;
     if (nicknames) {
-        for (DCUser *user in [readyBulkUsers allValues])
-            user.relationshipNickname = [nicknames objectForKey:user.snowflake];
+        for (NSString *userID in readyBulkUsers) {
+            DCUser *user = [readyBulkUsers objectForKey:userID];
+            NSString *nickname = [nicknames objectForKey:user.snowflake];
+            if (!DCEqualOptionalStrings(user.relationshipNickname, nickname))
+                user.relationshipNickname = nickname;
+        }
     }
     CFTimeInterval readyUsersElapsed = CFAbsoluteTimeGetCurrent() - readyUsersStarted;
 
@@ -2303,10 +2386,6 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
         [d objectForKey:@"private_channels"]
         earlyCreatedChannels:[earlyActivity objectForKey:@"new_private_channels"]];
     CFTimeInterval readyPrivateElapsed = CFAbsoluteTimeGetCurrent() - readyPrivateStarted;
-
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [NSNotificationCenter.defaultCenter postNotificationName:@"RELOAD CHANNEL LIST" object:nil];
-    });
 
     CFAbsoluteTime readyDMFinalizeStarted = CFAbsoluteTimeGetCurrent();
     // Refresh DM channel names with updated friend nicknames
@@ -2334,6 +2413,7 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     // reconcilePrivateChannelsFromReady: already publishes the DM snapshot in
     // most-recent-message order. Avoid sorting the same array a second time.
     CFTimeInterval readyDMFinalizeElapsed = CFAbsoluteTimeGetCurrent() - readyDMFinalizeStarted;
+    DCPerfLog(@"ReadyStall", @"initial entities users %.3fs private %.3fs DM finalize %.3fs", readyUsersElapsed, readyPrivateElapsed, readyDMFinalizeElapsed);
     DBGLOG(@"[GatewayPerf] READY entity detail users %.3fs, private %.3fs, DM finalize %.3fs",
            readyUsersElapsed, readyPrivateElapsed, readyDMFinalizeElapsed);
     // Reconcile server snapshots in place instead of replacing the complete
@@ -2423,7 +2503,20 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
         NSArray *readstatesArray = [d objectForKey:@"read_state"];
         if (![readstatesArray isKindOfClass:[NSArray class]]) readstatesArray = nil;
         NSSet *earlyReadChannels = [earlyActivity objectForKey:@"read_channels"];
-        for (NSDictionary *readstate in readstatesArray) {
+        DCPerfLog(@"ReadyStall", @"final bulk/settings/emoji %.1fms", (CFAbsoluteTimeGetCurrent() - guildReconcileFinished) * 1000.0);
+        __block NSUInteger readIndex = 0, guildIndex = 0, channelIndex = 0;
+        __block NSArray *muteChannels = nil;
+        __block CFTimeInterval finalActive = CFAbsoluteTimeGetCurrent() - guildReconcileFinished;
+        __block __weak void (^weakFinalize)(void) = nil;
+        void (^finalize)(void) = [^{
+            if (readyGeneration != self.readyCommitGeneration) {
+                if (completion) completion(initialMainTime + guildMainTime + finalActive);
+                return;
+            }
+            CFTimeInterval sliceStarted = DCPerfNow();
+
+            while (readIndex < readstatesArray.count && DCPerfNow() - sliceStarted < 0.008) {
+                NSDictionary *readstate = [readstatesArray objectAtIndex:readIndex++];
             if (![readstate isKindOfClass:[NSDictionary class]]) continue;
             NSString *readstateChannelId = [readstate objectForKey:@"id"];
             if (![readstateChannelId isKindOfClass:[NSString class]]) continue;
@@ -2435,19 +2528,30 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
                 [channelOfReadstate refreshUnreadState];
             else
                 [self applyReadyReadState:readstate toChannel:channelOfReadstate];
-        }
-        // Wire up channel mute state from userChannelSettings
-        for (DCGuild *guild in self.guilds) {
-            for (DCChannel *channel in [guild channelsSnapshot]) {
-                NSNumber *muteValue = self.userChannelSettings[channel.snowflake];
-                if (muteValue) {
-                    channel.muted = [muteValue boolValue];
+            }
+            while (readIndex == readstatesArray.count && guildIndex < guilds.count && DCPerfNow() - sliceStarted < 0.008) {
+                DCGuild *guild = [guilds objectAtIndex:guildIndex];
+                if (!muteChannels) muteChannels = [guild channelsSnapshot];
+                if (channelIndex < muteChannels.count) {
+                    DCChannel *channel = [muteChannels objectAtIndex:channelIndex++];
+                    NSNumber *muteValue = self.userChannelSettings[channel.snowflake];
+                    if (muteValue) channel.muted = [muteValue boolValue];
+                } else {
+                    [guild checkIfRead];
+                    guildIndex++;
+                    channelIndex = 0;
+                    muteChannels = nil;
                 }
             }
-            // Read-state import used to rescan the complete guild once per channel.
-            // All channel flags are now established, so one aggregate pass is enough.
-            [guild checkIfRead];
-        }
+            CFTimeInterval sliceElapsed = DCPerfNow() - sliceStarted;
+            finalActive += sliceElapsed;
+            if (sliceElapsed >= 0.050) DCPerfLog(@"ReadyStall", @"final read/mute slice %.1fms", sliceElapsed * 1000.0);
+            if (readIndex < readstatesArray.count || guildIndex < guilds.count) {
+                void (^continuation)(void) = weakFinalize;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.008 * NSEC_PER_SEC)), dispatch_get_main_queue(), continuation);
+                return;
+            }
+            CFTimeInterval tailStarted = DCPerfNow();
         // Keep communicator selection canonical too. With reconciliation this is
         // normally already the same object; the lookup only matters if READY
         // authoritatively removed the previously selected guild.
@@ -2486,25 +2590,39 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
         // safely use for RESUME.
         self.readyCommitInProgress = NO;
         self.didAuthenticate = YES;
-        self.hasImportedReadStateThisProcess = YES;
+        self.hasValidatedReadStateBaseline = YES;
         self.readyReadStateAvailable = YES;
         self.reconnectAttempts = 0;
         self.foregroundFastReconnect = NO;
         DBGLOG(@"Did authenticate!");
         [self persistDurableGatewayStateWithCompletion:nil];
 
-        CFTimeInterval finalMainTime = CFAbsoluteTimeGetCurrent() - guildReconcileFinished;
+        CFTimeInterval finalMainTime = finalActive + DCPerfNow() - tailStarted;
         CFTimeInterval activeMainTime = initialMainTime + guildMainTime + finalMainTime;
         DBGLOG(@"[GatewayPerf] READY handler elapsed %.3fs, active main %.3fs (initial %.3fs guilds %.3fs final %.3fs)",
                CFAbsoluteTimeGetCurrent() - readyStarted, activeMainTime,
                initialMainTime, guildMainTime, finalMainTime);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (readyGeneration != self.readyCommitGeneration) return;
+#ifdef DEBUG
+            CFTimeInterval observerStarted = DCPerfNow();
+#endif
             [NSNotificationCenter.defaultCenter postNotificationName:@"READY" object:self];
+#ifdef DEBUG
+            DCPerfLog(@"ReadyStall", @"READY notification only %.1fms", (DCPerfNow() - observerStarted) * 1000.0);
+#endif
             [self.alertView dismissWithClickedButtonIndex:0 animated:YES];
             [[DCConnectionPopup sharedPopup] dismiss];
+#ifdef DEBUG
+            DCPerfLog(@"ReadyStall", @"READY synchronous observers and dismissal %.1fms",
+                      (DCPerfNow() - observerStarted) * 1000.0);
+            DCReadyFinishRunLoopTrace();
+#endif
         });
         if (completion) completion(activeMainTime);
+        } copy];
+        weakFinalize = finalize;
+        dispatch_async(dispatch_get_main_queue(), finalize);
     }];
 }
 
@@ -2575,11 +2693,26 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     BOOL privateChannel = channel.type == DCChannelTypeDM || channel.type == DCChannelTypeGroupDM;
     if (latestChanged && privateChannel) [self repositionPrivateChannel:channel];
     if ((unreadChanged || (latestChanged && privateChannel)) && channel.snowflake.length) {
-        NSString *channelID = channel.snowflake;
+        NSString *channelID = [channel.snowflake copy];
+        @synchronized (self) {
+            if (!self.pendingActivityNotifications) self.pendingActivityNotifications = [NSMutableSet set];
+            if ([self.pendingActivityNotifications containsObject:channelID]) return;
+            [self.pendingActivityNotifications addObject:channelID];
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
+            @synchronized (self) {
+                [self.pendingActivityNotifications removeObject:channelID];
+            }
+#ifdef DEBUG
+            CFTimeInterval observerStarted = DCPerfNow();
+#endif
             [NSNotificationCenter.defaultCenter postNotificationName:@"MESSAGE ACK"
                                                               object:self
                                                             userInfo:@{@"channelId": channelID}];
+#ifdef DEBUG
+            CFTimeInterval observerElapsed = DCPerfNow() - observerStarted;
+            if (observerElapsed >= 0.025) DCPerfLog(@"ReadyStall", @"MESSAGE ACK observers %.1fms", observerElapsed * 1000.0);
+#endif
         });
     }
 }
@@ -2722,7 +2855,14 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     [self publishChannelActivity:channel oldUnread:oldUnread oldMentions:oldMentions latestChanged:latestChanged];
     if (selected) {
         dispatch_async(dispatch_get_main_queue(), ^{
+            #ifdef DEBUG
+            CFTimeInterval observerStarted = DCPerfNow();
+#endif
             [NSNotificationCenter.defaultCenter postNotificationName:@"MESSAGE CREATE" object:self userInfo:d];
+#ifdef DEBUG
+            CFTimeInterval observerElapsed = DCPerfNow() - observerStarted;
+            if (observerElapsed >= 0.025) DCPerfLog(@"ReadyStall", @"MESSAGE CREATE observers %.1fms", observerElapsed * 1000.0);
+#endif
         });
     }
 }
@@ -2819,9 +2959,7 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
 
             id rawName = [payload objectForKey:@"name"];
             if (![rawName isKindOfClass:[NSString class]] || [(NSString *)rawName length] == 0) {
-                if (channel.type == DCChannelTypeDM && channel.recipients.count == 1) {
-                    [self updateDirectMessageNameForChannel:channel recipient:[channel.recipients objectAtIndex:0]];
-                } else if (channel.type == DCChannelTypeGroupDM && channel.recipients.count) {
+                if (channel.type == DCChannelTypeGroupDM && channel.recipients.count) {
                     NSMutableArray *names = [NSMutableArray array];
                     for (DCUser *recipient in channel.recipients) {
                         NSString *name = [recipient displayName];
@@ -2976,6 +3114,7 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     // Later Gateway events remain queued until the final callback completes.
     void (^advance)(void) = [^{
         CFTimeInterval sliceBegan = DCPerfNow();
+
         if (generation != self.readyCommitGeneration) {
             if (completion) completion(nil, activeMainTime);
             return;
@@ -3031,6 +3170,10 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
                                     [[mergedMembers objectAtIndex:i] isKindOfClass:[NSArray class]])
                     ? [mergedMembers objectAtIndex:i] : nil;
 
+#ifdef DEBUG
+                CFTimeInterval guildStarted = DCPerfNow();
+                DCReadyGuildReconcilePerf beforeGuild = perf;
+#endif
                 DCGuild *guild = [existingGuildsByID objectForKey:guildID];
                 BOOL alreadyRegistered = guild && [[guildData objectForKey:@"channels"] isKindOfClass:[NSArray class]];
                 if (guild) {
@@ -3054,6 +3197,22 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
                     newGuilds++;
                 }
 
+#ifdef DEBUG
+                CFTimeInterval guildElapsed = DCPerfNow() - guildStarted;
+                if (guildElapsed >= 0.025) {
+                    DCPerfLog(@"ReadyStall", @"guild detail index=%lu channels=%lu total=%.1fms metadata=%.1fms roles=%.1fms emojis=%.1fms members=%.1fms merge=%.1fms properties=%.1fms permissions=%.1fms membership=%.1fms sort=%.1fms",
+                              (unsigned long)(i + 1), (unsigned long)(perf.channelsProcessed - beforeGuild.channelsProcessed), guildElapsed * 1000.0,
+                              (perf.metadata - beforeGuild.metadata) * 1000.0,
+                              (perf.metadataRoles - beforeGuild.metadataRoles) * 1000.0,
+                              (perf.metadataEmojis - beforeGuild.metadataEmojis) * 1000.0,
+                              (perf.metadataMembers - beforeGuild.metadataMembers) * 1000.0,
+                              (perf.channelMerge - beforeGuild.channelMerge) * 1000.0,
+                              (perf.channelProperties - beforeGuild.channelProperties) * 1000.0,
+                              (perf.channelPermissions - beforeGuild.channelPermissions) * 1000.0,
+                              (perf.channelMembership - beforeGuild.channelMembership) * 1000.0,
+                              (perf.channelSort - beforeGuild.channelSort) * 1000.0);
+                }
+#endif
                 [result addObject:guild];
                 if (alreadyRegistered) {
                     perf.skippedGuildPublishPasses++;
@@ -3073,6 +3232,12 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
         }
 
         CFTimeInterval sliceTime = DCPerfNow() - sliceBegan;
+#ifdef DEBUG
+        if (sliceTime >= 0.050)
+            DCPerfLog(@"ReadyStall", @"guild slice %lu through guild %lu/%lu %.1fms",
+                      (unsigned long)(sliceCount + 1), (unsigned long)nextGuildIndex,
+                      (unsigned long)guildJsons.count, sliceTime * 1000.0);
+#endif
         activeMainTime += sliceTime;
         maxSliceTime = MAX(maxSliceTime, sliceTime);
         sliceCount++;
@@ -3088,12 +3253,19 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
             }
             return;
         }
-        CFTimeInterval finalizeBegan = DCPerfNow();
         // The old code scanned the complete global channel dictionary once for
         // every guild. READY can make the same authoritative decision in one pass.
-        CFAbsoluteTime staleSweepStarted = CFAbsoluteTimeGetCurrent();
+        CFTimeInterval snapshotStarted = DCPerfNow();
         NSArray *allKnownChannelIDs = [[self.channels allKeys] copy];
-        for (NSString *channelID in allKnownChannelIDs) {
+        __block CFTimeInterval staleSweep = DCPerfNow() - snapshotStarted;
+        __block NSUInteger staleIndex = 0;
+        __block __weak void (^weakSweep)(void) = nil;
+        void (^sweep)(void) = [^{
+        if (generation != self.readyCommitGeneration) { if (completion) completion(nil, activeMainTime + staleSweep); return; }
+        CFTimeInterval sweepStarted = DCPerfNow();
+
+        while (staleIndex < allKnownChannelIDs.count && DCPerfNow() - sweepStarted < 0.008) {
+            NSString *channelID = [allKnownChannelIDs objectAtIndex:staleIndex++];
             DCChannel *channel = [self.channels objectForKey:channelID];
             NSString *parentGuildID = channel.parentGuild.snowflake;
             if (![parentGuildID isKindOfClass:[NSString class]]) continue;
@@ -3104,7 +3276,15 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
             [[DCMessageStore sharedInstance] removeWindowForChannel:channelID];
             perf.staleChannelsRemoved++;
         }
-        CFTimeInterval staleSweep = CFAbsoluteTimeGetCurrent() - staleSweepStarted;
+        staleSweep += DCPerfNow() - sweepStarted;
+        if (staleIndex < allKnownChannelIDs.count) {
+            void (^continuation)(void) = weakSweep;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.008 * NSEC_PER_SEC)), dispatch_get_main_queue(), continuation);
+            return;
+        }
+        activeMainTime += staleSweep;
+        CFTimeInterval finalizeBegan = DCPerfNow();
+        DCPerfLog(@"ReadyStall", @"stale channel sweep %.1fms", staleSweep * 1000.0);
 
         // A full READY is authoritative membership state. Quietly retire guilds
         // that are no longer present without running per-guild checkpoint/UI work.
@@ -3180,6 +3360,9 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
                continuationCount ? totalSliceWait / continuationCount : 0.0,
                maxSliceWait, DCPerfNow() - sliceBegan);
         if (completion) completion(result, activeMainTime);
+        } copy];
+        weakSweep = sweep;
+        dispatch_async(dispatch_get_main_queue(), sweep);
     } copy];
     weakAdvance = advance;
     sliceQueuedAt = DCPerfNow();
@@ -3187,62 +3370,78 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
 }
 
 - (void)loadGuildIconHash:(NSString *)iconHash forGuild:(DCGuild *)guild {
-    if (!guild || !guild.snowflake) return;
+    if (!guild || !guild.snowflake.length) return;
+    static char requestKey;
+    static dispatch_queue_t renderQueue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        renderQueue = dispatch_queue_create("Discord::GuildIconRender", DISPATCH_QUEUE_SERIAL);
+        dispatch_set_target_queue(renderQueue, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0));
+    });
 
-    guild.iconID = iconHash;
+    BOOL sameHash = [guild.iconID isEqualToString:iconHash];
+    UIImage *defaultIcon = DCDefaultGuildIconForSnowflake(guild.snowflake);
     if (!iconHash.length) {
+        objc_setAssociatedObject(guild, &requestKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        guild.iconID = nil;
         guild.iconURL = nil;
-        guild.icon = DCDefaultGuildIconForSnowflake(guild.snowflake);
+        guild.icon = defaultIcon;
         dispatch_async(dispatch_get_main_queue(), ^{
-            [NSNotificationCenter.defaultCenter postNotificationName:@"RELOAD GUILD"
-                                                              object:guild];
+            [NSNotificationCenter.defaultCenter postNotificationName:@"RELOAD GUILD" object:guild];
         });
         return;
     }
 
-    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:
-        @"https://cdn.discordapp.com/icons/%@/%@.png?size=80",
-        guild.snowflake, iconHash]];
-    guild.iconURL = [url absoluteString];
-    // Do not display an explicitly stale icon while the hash-versioned asset
-    // is being resolved from SDWebImage's disk cache/network.
-    guild.icon = DCDefaultGuildIconForSnowflake(guild.snowflake);
+    if (sameHash && guild.icon && guild.icon != defaultIcon) return;
+    NSDictionary *previous = objc_getAssociatedObject(guild, &requestKey);
+    if (sameHash && [previous[@"hash"] isEqualToString:iconHash]) {
+        NSNumber *retryAfter = previous[@"retryAfter"];
+        if (retryAfter ? [retryAfter doubleValue] > DCPerfNow() :
+            DCPerfNow() - [previous[@"started"] doubleValue] < 60.0) return;
+    }
 
+    guild.iconID = iconHash;
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:
+        @"https://cdn.discordapp.com/icons/%@/%@.png?size=80", guild.snowflake, iconHash]];
+    guild.iconURL = [url absoluteString];
+    if (!sameHash || !guild.icon) guild.icon = defaultIcon;
+
+    NSDictionary *request = @{@"hash": [iconHash copy], @"started": @(DCPerfNow())};
+    objc_setAssociatedObject(guild, &requestKey, request, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSString *token = [self.token copy];
+    CGFloat scale = UIScreen.mainScreen.scale;
     [[SDWebImageManager sharedManager]
-        downloadImageWithURL:url
-                     options:SDWebImageRetryFailed
-                    progress:nil
-                   completed:^(UIImage *image, NSError *error,
-                               SDImageCacheType cacheType, BOOL finished,
-                               NSURL *imageURL) {
-        if (!image || !finished) {
-            DBGLOG(@"[GUILD_UPDATE] Failed icon %@ for guild %@: %@",
-                   iconHash, guild.snowflake, error);
+        downloadImageWithURL:url options:SDWebImageRetryFailed progress:nil
+        completed:^(UIImage *image, NSError *error, SDImageCacheType cacheType, BOOL finished, NSURL *imageURL) {
+        if (!finished) return;
+        if (!image) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (objc_getAssociatedObject(guild, &requestKey) != request) return;
+                objc_setAssociatedObject(guild, &requestKey,
+                    @{@"hash": request[@"hash"], @"retryAfter": @(DCPerfNow() + 5.0)},
+                    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            });
             return;
         }
-        // A second update may have arrived while this request was in flight.
-        if (![guild.iconID isEqualToString:iconHash]) return;
-
-        dispatch_async(dispatch_get_global_queue(
-            DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            CGSize itemSize = CGSizeMake(40.0f, 40.0f);
-            UIGraphicsBeginImageContextWithOptions(itemSize, NO,
-                                                   UIScreen.mainScreen.scale);
-            [image drawInRect:CGRectMake(0.0f, 0.0f,
-                                         itemSize.width, itemSize.height)];
-            UIImage *resized = UIGraphicsGetImageFromCurrentImageContext();
-            UIGraphicsEndImageContext();
-            UIImage *source = resized ?: image;
-            [DCContentManager processedGuildIcon:source];
-            [DCContentManager processedFolderMiniGuildIcon:source];
-
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (![guild.iconID isEqualToString:iconHash] ||
-                    ![self.guilds containsObject:guild]) return;
-                guild.icon = source;
-                [NSNotificationCenter.defaultCenter postNotificationName:@"RELOAD GUILD"
-                                                                  object:guild];
-            });
+        dispatch_async(renderQueue, ^{
+            @autoreleasepool {
+                CGSize itemSize = CGSizeMake(40.0f, 40.0f);
+                UIGraphicsBeginImageContextWithOptions(itemSize, NO, scale);
+                [image drawInRect:CGRectMake(0, 0, itemSize.width, itemSize.height)];
+                UIImage *source = UIGraphicsGetImageFromCurrentImageContext() ?: image;
+                UIGraphicsEndImageContext();
+                [DCContentManager processedGuildIcon:source];
+                [DCContentManager processedFolderMiniGuildIcon:source];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (objc_getAssociatedObject(guild, &requestKey) != request) return;
+                    objc_setAssociatedObject(guild, &requestKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    if (![self.token isEqualToString:token] || ![guild.iconID isEqualToString:iconHash] ||
+                        ![self.guilds containsObject:guild]) return;
+                    guild.icon = source;
+                    [NSNotificationCenter.defaultCenter postNotificationName:@"RELOAD GUILD"
+                        object:guild userInfo:@{@"iconOnly": @YES}];
+                });
+            }
         });
     }];
 }
@@ -3353,10 +3552,19 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     id rawRoles = [d objectForKey:@"roles"];
     BOOL retainedRoleRecords = NO;
     if (forReady && [preparedRoles isKindOfClass:[NSMutableDictionary class]] && guild.roles.count == preparedRoles.count) {
-        NSDictionary *records = [guild roleRecordsSnapshot];
+        NSDictionary *roleMap = guild.roles;
+        BOOL lazy = [roleMap isKindOfClass:NSClassFromString(@"DCLazyRoleMap")];
+        NSDictionary *records = lazy ? [guild roleRecordsSnapshot] : nil;
         retainedRoleRecords = YES;
         for (NSString *roleID in preparedRoles) {
             NSDictionary *data = preparedRoles[roleID];
+            if (!lazy) {
+                if (!DCReadyRoleMatchesJSON([roleMap objectForKey:roleID], data)) {
+                    retainedRoleRecords = NO;
+                    break;
+                }
+                continue;
+            }
             NSDictionary *record = records[roleID];
             id colors = data[@"colors"];
             id color = [colors isKindOfClass:[NSDictionary class]] ? colors[@"primary_color"] : nil;
@@ -4061,6 +4269,22 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
 
     if (!recipientIDs) return;
 
+    // Reuse relationships only when every identity is still canonical.
+    DCUser *currentUser = [self userForSnowflake:self.snowflake];
+    if ([channel.recipientIDs isEqualToArray:recipientIDs] &&
+        channel.recipients.count == recipientIDs.count &&
+        channel.users.count == recipientIDs.count + (currentUser ? 1 : 0)) {
+        BOOL matches = YES;
+        for (NSUInteger i = 0; i < recipientIDs.count; i++) {
+            DCUser *canonical = [self userForSnowflake:[recipientIDs objectAtIndex:i]];
+            if (!canonical || [channel.recipients objectAtIndex:i] != canonical ||
+                [channel.users objectAtIndex:i] != canonical) {
+                matches = NO;
+                break;
+            }
+        }
+        if (matches && (!currentUser || channel.users.lastObject == currentUser)) return;
+    }
     channel.recipientIDs = [NSArray arrayWithArray:recipientIDs];
     NSMutableArray *recipients = [NSMutableArray array];
     for (NSString *recipientID in recipientIDs) {
@@ -4070,7 +4294,6 @@ static BOOL DCDecodeGuildLayoutProto(NSData *protoData,
     channel.recipients = recipients;
 
     NSMutableArray *users = [recipients mutableCopy];
-    DCUser *currentUser = [self userForSnowflake:self.snowflake];
     if (currentUser) [users addObject:currentUser];
     channel.users = users;
 }
@@ -5267,9 +5490,10 @@ typedef struct {
         self.didAuthenticate = YES;
         self.reconnectAttempts = 0;
         self.foregroundFastReconnect = NO;
-        DCPerfLog(@"RecoveryPerf", @"RESUMED main commit (read state imported=%d)", self.hasImportedReadStateThisProcess);
-        // RESUMED carries no authoritative read-state snapshot of its own.
-        self.readyReadStateAvailable = self.hasImportedReadStateThisProcess;
+        // RESUME replays dispatches against the validated session baseline.
+        // Read cursors become usable only after the replay has completed.
+        self.readyReadStateAvailable = self.hasValidatedReadStateBaseline;
+        DCPerfLog(@"RecoveryPerf", @"RESUMED main commit (read state available=%d)", self.readyReadStateAvailable);
         [self.alertView dismissWithClickedButtonIndex:0 animated:YES];
         [[DCConnectionPopup sharedPopup] dismiss];
 
@@ -5593,6 +5817,9 @@ typedef struct {
     self.resumeGatewayURL = resumeURL;
     self.sequenceNumber = sequence;
     self.persistedSequenceNumber = sequence;
+    // The durable checkpoint is written after its matching guild/user archives.
+    // Do not expose this baseline as live read state until RESUMED arrives.
+    self.hasValidatedReadStateBaseline = YES;
     DBGLOG(@"[GatewayCheckpoint] Restored sequence %li (age %.1fs); attempting cold RESUME",
            (long)sequence, age);
     return YES;
@@ -5807,7 +6034,7 @@ typedef struct {
 
     BOOL socketAttemptingResume = hasResumableSession || pendingColdResume;
     BOOL socketAttemptingColdResume =
-        socketAttemptingResume && !self.hasImportedReadStateThisProcess;
+        socketAttemptingResume && !self.hasValidatedReadStateBaseline;
 
     NSConditionLock *coldStartBarrier = self.coldStartModelBarrier;
     __block NSString *coldIdentifyText = nil;
@@ -6006,17 +6233,50 @@ typedef struct {
                         [eventType isEqualToString:@"GUILD_MEMBERS_CHUNK"];
 
                     if ([eventType isEqualToString:@"READY"]) {
+                        NSMutableArray *guildActivity = [NSMutableArray array];
+                        id rawGuilds = [d objectForKey:@"guilds"];
+                        if ([rawGuilds isKindOfClass:[NSArray class]]) {
+                            for (NSDictionary *guild in rawGuilds) {
+                                if (![guild isKindOfClass:[NSDictionary class]]) continue;
+                                id guildID = [guild objectForKey:@"id"];
+                                if (![guildID isKindOfClass:[NSString class]] || ![guildID length]) continue;
+                                for (NSString *key in @[@"channels", @"threads"]) {
+                                    id channels = [guild objectForKey:key];
+                                    if (![channels isKindOfClass:[NSArray class]]) continue;
+                                    for (NSDictionary *payload in channels) {
+                                        if (![payload isKindOfClass:[NSDictionary class]]) continue;
+                                        id channelID = [payload objectForKey:@"id"];
+                                        if (![channelID isKindOfClass:[NSString class]] || ![payload objectForKey:@"last_message_id"]) continue;
+                                        [guildActivity addObject:@[guildID, channelID, payload]];
+                                    }
+                                }
+                            }
+                        }
+                        NSMutableDictionary *activityPayload = [d mutableCopy];
+                        [activityPayload setObject:guildActivity forKey:@"early_guild_activity"];
                         __block BOOL acceptedEarlyReady = NO;
                         __block NSDictionary *earlyActivity = nil;
                         __block NSDictionary *cachedOverwrites = nil;
-                        dispatch_sync(dispatch_get_main_queue(), ^{
+                        dispatch_semaphore_t earlyFinished = dispatch_semaphore_create(0);
+                        dispatch_async(dispatch_get_main_queue(), ^{
                             DCServerCommunicator *communicator = weakSelf;
-                            if (![communicator acceptGatewayDispatch:parsedJsonResponse socket:socket]) return;
+                            if (![communicator acceptGatewayDispatch:parsedJsonResponse socket:socket]) { dispatch_semaphore_signal(earlyFinished); return; }
                             communicator.readyCommitInProgress = YES;
                             communicator.readyReadStateAvailable = NO;
                             communicator.didAuthenticate = NO;
                             acceptedEarlyReady = YES;
-                            earlyActivity = [communicator publishEarlyReadyActivity:d];
+                            NSUInteger earlyGeneration = communicator.readyCommitGeneration;
+#ifdef DEBUG
+                            DCReadyStartRunLoopTrace();
+                            CFTimeInterval earlyStarted = DCPerfNow();
+#endif
+                            [communicator publishEarlyReadyActivity:activityPayload socket:socket completion:^(NSDictionary *activity) {
+                            earlyActivity = activity;
+                            if (earlyGeneration != communicator.readyCommitGeneration || ![communicator isCurrentGatewaySocket:socket] || !communicator.gatewayDispatchesAllowed) { acceptedEarlyReady = NO; dispatch_semaphore_signal(earlyFinished); return; }
+#ifdef DEBUG
+                            DCPerfLog(@"ReadyStall", @"early activity elapsed including observers %.1fms",
+                                      (DCPerfNow() - earlyStarted) * 1000.0);
+#endif
                             CFAbsoluteTime snapshotStarted = CFAbsoluteTimeGetCurrent();
                             NSMutableDictionary *snapshot = [NSMutableDictionary dictionary];
                             for (DCGuild *guild in communicator.guilds) {
@@ -6027,9 +6287,12 @@ typedef struct {
                                 }
                             }
                             cachedOverwrites = snapshot;
-                            DBGLOG(@"[GatewayPerf] READY overwrite snapshot %lu channels %.3fs",
+                            DCPerfLog(@"ReadyStall", @"READY overwrite snapshot %lu channels %.3fs",
                                    (unsigned long)snapshot.count, CFAbsoluteTimeGetCurrent() - snapshotStarted);
+                            dispatch_semaphore_signal(earlyFinished);
+                            }];
                         });
+                        dispatch_semaphore_wait(earlyFinished, DISPATCH_TIME_FOREVER);
                         if (!acceptedEarlyReady || ![weakSelf isCurrentGatewaySocket:socket]) break;
                         // READY preparation is pure JSON-derived work. Compute
                         // permission results and final channel order here on the
@@ -6160,6 +6423,7 @@ typedef struct {
 
 - (void)clearGatewaySession {
     self.coldResumeCheckpoint = nil;
+    self.hasValidatedReadStateBaseline = NO;
     pthread_mutex_lock(&DCGatewayCursorLock);
     self.gatewayDispatchesAllowed = NO;
     self.sequenceNumber = 0;
@@ -6204,7 +6468,7 @@ typedef struct {
         if (self.readyCommitInProgress) {
             // A partially applied READY cannot be used as a resume baseline.
             self.readyCommitInProgress = NO;
-            self.hasImportedReadStateThisProcess = NO;
+            self.hasValidatedReadStateBaseline = NO;
             [self clearGatewaySession];
         }
         self.didAuthenticate = NO;
@@ -6451,7 +6715,7 @@ typedef struct {
     self.readyCommitInProgress = NO;
     self.readyCommitGeneration++;
     self.readyReadStateAvailable = NO;
-    self.hasImportedReadStateThisProcess = NO;
+    self.hasValidatedReadStateBaseline = NO;
     [self stopHeartbeatTimer];
     [self clearGatewaySession];
     [self retireGatewaySocket];

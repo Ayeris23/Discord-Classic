@@ -9,6 +9,7 @@
 #import "DCGuildListViewController.h"
 #import "DCChannelListViewController.h"
 #import "DCGuild.h"
+#import "DCUser.h"
 #import "DCServerCommunicator.h"
 #import "DCTools.h"
 
@@ -47,7 +48,7 @@
                                              object:nil];
 
     [NSNotificationCenter.defaultCenter addObserver:self
-                                           selector:@selector(handleReady)
+                                           selector:@selector(handleGuildReload:)
                                                name:@"RELOAD GUILD"
                                              object:nil];
 }
@@ -107,6 +108,26 @@
     [self.tableView reloadData];
 }
 
+- (void)handleGuildReload:(NSNotification *)notification {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self handleGuildReload:notification]; });
+        return;
+    }
+    if (![notification.userInfo[@"iconOnly"] boolValue]) {
+        [self handleReady];
+        return;
+    }
+    if (!self.isViewLoaded || !self.view.window) return;
+    NSArray *guilds = DCServerCommunicator.sharedInstance.guilds;
+    if ([self.tableView numberOfRowsInSection:0] != (NSInteger)guilds.count) return;
+    NSUInteger index = [guilds indexOfObjectIdenticalTo:notification.object];
+    if (index == NSNotFound) return;
+    UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:[NSIndexPath indexPathForRow:index inSection:0]];
+    DCGuild *guild = [guilds objectAtIndex:index];
+    cell.imageView.image = guild.icon;
+    [cell setNeedsLayout];
+}
+
 - (void)handleReady {
     // Refresh tableView data on READY notification
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -133,6 +154,16 @@
     // Guild name and icon
     [cell.textLabel setText:guildAtRowIndex.name];
     [cell.imageView setImage:guildAtRowIndex.icon];
+    if (guildAtRowIndex.iconID.length && (!guildAtRowIndex.icon ||
+        [[DCUser defaultAvatars] containsObject:guildAtRowIndex.icon])) {
+        NSString *hash = [guildAtRowIndex.iconID copy];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            DCServerCommunicator *communicator = DCServerCommunicator.sharedInstance;
+            if ([guildAtRowIndex.iconID isEqualToString:hash] &&
+                [communicator.guilds containsObject:guildAtRowIndex])
+                [communicator loadGuildIconHash:hash forGuild:guildAtRowIndex];
+        });
+    }
 
     return cell;
 }

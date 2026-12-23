@@ -87,7 +87,11 @@ static void DCRuntimeWatchStart(void) {
         __block NSUInteger samples = 0;
         dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), NSEC_PER_SEC / 2, NSEC_PER_SEC / 10);
         dispatch_source_set_event_handler(timer, ^{
-            if (!OSAtomicAdd32Barrier(0, &DCRuntimeWatchActive)) return;
+            if (!DCConsoleLoggingEnabled() || !OSAtomicAdd32Barrier(0, &DCRuntimeWatchActive)) {
+                queued = 0;
+                samples = 0;
+                return;
+            }
             CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
             if (!queued || OSAtomicAdd32Barrier(0, &DCRuntimeWatchAcknowledged)) {
                 if (samples) NSLog(@"[RuntimeStack] main recovered after %.3fs (upper bound)", now - queued);
@@ -447,6 +451,12 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
                              icons:(NSUInteger)icons {
     if (![self isCurrentHydrationToken:token]) return;
     DCServerCommunicator *communicator = DCServerCommunicator.sharedInstance;
+    if ([communicator isReadyReconciliationInProgress] && ![communicator isColdResumePending]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            [self relinkCachedPrivateChannels:channels fromIndex:index token:token changed:changed icons:icons];
+        });
+        return;
+    }
     CFTimeInterval started = DCPerfNow();
     NSUInteger end = MIN(index + 8, channels.count);
     for (NSUInteger i = index; i < end; i++) {
@@ -505,6 +515,12 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
                    started:(CFTimeInterval)started active:(CFTimeInterval)active {
     if (![self isCurrentHydrationToken:token]) return;
     DCServerCommunicator *communicator = DCServerCommunicator.sharedInstance;
+    if ([communicator isReadyReconciliationInProgress] && ![communicator isColdResumePending]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            [self publishCachedUsers:cachedUsers keys:keys fromIndex:index token:token started:started active:active];
+        });
+        return;
+    }
     CFTimeInterval sliceStarted = DCPerfNow();
     NSUInteger end = MIN(index + 32, keys.count);
     NSMutableDictionary *batch = [NSMutableDictionary dictionaryWithCapacity:end - index];
@@ -578,7 +594,7 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
         });
         return;
     }
-    NSUInteger end = MIN(index + 6, guilds.count);
+    NSUInteger end = MIN(index + 2, guilds.count);
     NSArray *defaults = [DCUser defaultAvatars];
     for (NSUInteger i = index; i < end; i++) {
         DCGuild *guild = [guilds objectAtIndex:i];
@@ -590,7 +606,7 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
         [communicator loadGuildIconHash:guild.iconID forGuild:guild];
     }
     if (end < guilds.count) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [self hydrateCachedGuildIcons:guilds fromIndex:end token:token];
         });
     }
@@ -628,7 +644,13 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
     DCPerfLog(@"LaunchPerf", @"startup priority released (%@)", reason);
     void (^publish)(void) = self.pendingCachedUserPublication;
     self.pendingCachedUserPublication = nil;
-    if (publish) publish();
+    if (publish) {
+        if (([reason isEqualToString:@"READY"] || [reason isEqualToString:@"RESUMED"]) &&
+            ![DCServerCommunicator.sharedInstance isColdResumePending])
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), publish);
+        else
+            publish();
+    }
     [self startDeferredColdStartHydration];
     if (self.chatParserPrewarmPending) [self scheduleChatParserPrewarm];
 }
@@ -639,7 +661,8 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (DCServerCommunicator.sharedInstance.didAuthenticate &&
             [self isCurrentHydrationToken:self.coldStartHydrationToken])
-            [self releaseColdStartPriorityWithReason:@"READY"];
+            [self releaseColdStartPriorityWithReason:
+                [notification.name isEqualToString:@"CONNECTION_RESTORED"] ? @"RESUMED" : @"READY"];
     });
 }
 
@@ -664,8 +687,8 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
             [self releaseColdStartPriorityWithReason:@"READY"];
         } else if (!self.coldStartPriorityTimerScheduled) {
             self.coldStartPriorityTimerScheduled = YES;
-            DCPerfLog(@"LaunchPerf", @"startup priority waiting for READY (3s fallback)");
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            DCPerfLog(@"LaunchPerf", @"startup priority waiting for READY (30s fallback)");
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
                 if ([self isCurrentHydrationToken:token])
                     [self releaseColdStartPriorityWithReason:@"timeout"];
             });
@@ -681,7 +704,9 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
     self.coldStartIconGuilds = nil;
     if (guilds.count) {
         DCPerfLog(@"LaunchPerf", @"deferred guild icon hydration started (%lu guilds)", (unsigned long)guilds.count);
-        [self hydrateCachedGuildIcons:guilds fromIndex:0 token:token];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            [self hydrateCachedGuildIcons:guilds fromIndex:0 token:token];
+        });
     }
 }
 
@@ -712,6 +737,10 @@ static void DCHydrateCachedPrivateChannelIcon(DCChannel *channel) {
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(handleStartupReady:)
                                                  name:@"READY"
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleStartupReady:)
+                                                 name:@"CONNECTION_RESTORED"
                                                object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(mentionCountDidChange:)

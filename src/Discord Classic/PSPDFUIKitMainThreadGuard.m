@@ -34,7 +34,7 @@ BOOL PSPDFReplaceMethodWithBlock(Class c, SEL origSEL, SEL newSEL, id block) {
 
 static void PSPDFLogOffMainUIKitCall(UIView *view, SEL selector) {
     static NSUInteger loggedCallCount = 0;
-    if (loggedCallCount >= 8) return;
+    if (!DCConsoleLoggingEnabled() || loggedCallCount >= 8) return;
     loggedCallCount++;
 
     NSLog(@"[UIKitMainThreadGuard] %@ sent to %@ off main thread. Stack: %@",
@@ -44,7 +44,6 @@ static void PSPDFLogOffMainUIKitCall(UIView *view, SEL selector) {
 }
 
 __attribute__((constructor)) static void PSPDFUIKitMainThreadGuard(void) {
-    setenv("CA_DEBUG_TRANSACTIONS", "1", 1);
     @autoreleasepool {
         for (NSString *selStr in @[PROPERTY(setNeedsLayout), PROPERTY(setNeedsDisplay), PROPERTY(setNeedsDisplayInRect:)]) {
             SEL selector = NSSelectorFromString(selStr);

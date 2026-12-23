@@ -12,6 +12,8 @@
 #import <mach/mach_time.h>
 #import <stdarg.h>
 
+extern void DCSetConsoleLoggingEnabled(BOOL enabled);
+
 static uint64_t DCPerfOrigin;
 static double DCPerfSecondsPerTick;
 static BOOL DCLaunchPerfActive;
@@ -21,12 +23,13 @@ CFTimeInterval DCPerfNow(void) {
 }
 
 void DCPerfLog(NSString *category, NSString *format, ...) {
+    if (!DCConsoleLoggingEnabled()) return;
     CFTimeInterval elapsed = DCPerfNow();
     va_list args;
     va_start(args, format);
     NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
-    (NSLog)(@"[%@] +%.3fs %@", category, elapsed, message);
+    NSLog(@"[%@] +%.3fs %@", category, elapsed, message);
 }
 
 BOOL DCLaunchPerfIsActive(void) {
@@ -35,7 +38,7 @@ BOOL DCLaunchPerfIsActive(void) {
 
 DCLaunchPerfScope DCLaunchPerfBegin(const char *name) {
     DCLaunchPerfScope scope = { NULL, 0 };
-    if (DCLaunchPerfIsActive()) {
+    if (DCConsoleLoggingEnabled() && DCLaunchPerfIsActive()) {
         scope.name = name;
         scope.started = DCPerfNow();
         DCPerfLog(@"LaunchPerf", @"%s begin", name);
@@ -62,14 +65,18 @@ int main(int argc, char *argv[]) {
     mach_timebase_info(&timebase);
     DCPerfSecondsPerTick = ((double)timebase.numer / timebase.denom) / 1e9;
     DCLaunchPerfActive = YES;
-#ifdef DEBUG
-    setenv("NSZombieEnabled", "YES", 1);
-    setenv("NSDeallocateZombies", "YES", 1);
-    setenv("MallocStackLogging", "1", 1);
-    setenv("MallocStackLoggingNoCompact", "1", 1);
-    setenv("NSAutoreleaseFreedObjectCheckEnabled", "YES", 1);
-#endif
     @autoreleasepool {
+        DCSetConsoleLoggingEnabled([[NSUserDefaults standardUserDefaults] boolForKey:@"developerConsoleLogging"]);
+        if (DCConsoleLoggingEnabled()) {
+            setenv("CA_DEBUG_TRANSACTIONS", "1", 1);
+#ifdef DEBUG
+            setenv("NSZombieEnabled", "YES", 1);
+            setenv("NSDeallocateZombies", "YES", 1);
+            setenv("MallocStackLogging", "1", 1);
+            setenv("MallocStackLoggingNoCompact", "1", 1);
+            setenv("NSAutoreleaseFreedObjectCheckEnabled", "YES", 1);
+#endif
+        }
 #ifdef DEBUG
         DCPerfLog(@"LaunchPerf", @"main entered (DEBUG; memory diagnostics requested)");
 #else

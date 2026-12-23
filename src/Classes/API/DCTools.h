@@ -40,9 +40,9 @@ typedef struct {
 DCLaunchPerfScope DCLaunchPerfBegin(const char *name);
 void DCLaunchPerfEnd(DCLaunchPerfScope *scope);
 #define DC_LAUNCH_SCOPE(name) \
-    DCLaunchPerfScope dcLaunchScope __attribute__((cleanup(DCLaunchPerfEnd))) = DCLaunchPerfBegin(name)
+    DCLaunchPerfScope dcLaunchScope __attribute__((unused, cleanup(DCLaunchPerfEnd))) = DCLaunchPerfBegin(name)
 #define DC_LAUNCH_MARK(...) do { \
-    if (DCLaunchPerfIsActive()) DCPerfLog(@"LaunchPerf", __VA_ARGS__); \
+    if (DCConsoleLoggingEnabled() && DCLaunchPerfIsActive()) DCPerfLog(@"LaunchPerf", __VA_ARGS__); \
 } while (0)
 
 #define TICK(var)   NSDate *tick_##var = [NSDate date]

@@ -191,6 +191,7 @@
 @property (nonatomic, assign) CGFloat composerOffsetBeforeEdit;
 @property (nonatomic, assign) BOOL composerWasAtBottomBeforeEdit;
 @property (nonatomic, assign) BOOL composerHasPendingEditOffset;
+@property (nonatomic, assign) BOOL composerResizePending;
 @property (nonatomic, retain) ALAssetsLibrary *attachmentAssetLibrary;
 - (void)resetTypingIndicatorForChannelChange;
 - (void)updateChatLookupForInput;
@@ -1642,10 +1643,8 @@ static dispatch_queue_t chat_presentation_queue;
     self.unreadBoundaryChannelID = channel.snowflake;
     self.unreadBoundaryReadID = nil;
 
-    // The divider is live API state. Channel archives may contain an older
-    // lastReadMessageId for cold-start presentation, but that value must never
-    // create a New Messages boundary until READY has imported read_state in
-    // this process.
+    // A cached cursor may only establish a divider after fresh READY or
+    // successful RESUME against a validated durable Gateway checkpoint.
     if (!DCServerCommunicator.sharedInstance.readyReadStateAvailable ||
         !self.unreadEntryStateVerified) {
         return;
@@ -2955,8 +2954,9 @@ static dispatch_queue_t chat_presentation_queue;
 }
 
 - (void)updateSendButtonEnabledState {
-    BOOL hasStagedAttachments = !self.editingMessage && [self currentStagedAttachmentAssets].count > 0;
-    self.sendButton.enabled = self.inputField.text.length != 0 || hasStagedAttachments;
+    BOOL enabled = self.inputField.text.length != 0 ||
+        (!self.editingMessage && [self currentStagedAttachmentAssets].count > 0);
+    if (self.sendButton.enabled != enabled) self.sendButton.enabled = enabled;
 }
 
 #pragma mark - Chat input lookup
@@ -3253,6 +3253,9 @@ static dispatch_queue_t chat_presentation_queue;
 }
 
 - (void)textViewDidChange:(UITextView *)textView {
+#ifdef DEBUG
+    CFTimeInterval inputStarted = DCPerfNow();
+#endif
     self.inputFieldPlaceholder.hidden = self.inputField.text.length != 0;
     [self updateSendButtonEnabledState];
     int currentTimeInterval           = [[NSDate date] timeIntervalSince1970];
@@ -3261,8 +3264,27 @@ static dispatch_queue_t chat_presentation_queue;
                 .selectedChannel sendTypingIndicator];
         lastTimeInterval = currentTimeInterval;
     }
-    [self resizeInputField];
+    if (!self.composerResizePending) {
+        self.composerResizePending = YES;
+        __weak DCChatViewController *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            DCChatViewController *controller = weakSelf;
+            if (!controller.composerResizePending) return;
+#ifdef DEBUG
+            CFTimeInterval resizeStarted = DCPerfNow();
+#endif
+            [controller resizeInputField];
+#ifdef DEBUG
+            CFTimeInterval resizeElapsed = DCPerfNow() - resizeStarted;
+            if (resizeElapsed >= 0.025) DCPerfLog(@"ReadyStall", @"composer resize %.1fms", resizeElapsed * 1000.0);
+#endif
+        });
+    }
     if (textView == self.inputField) [self updateChatLookupForInput];
+#ifdef DEBUG
+    CFTimeInterval inputElapsed = DCPerfNow() - inputStarted;
+    if (inputElapsed >= 0.025) DCPerfLog(@"ReadyStall", @"composer change %.1fms", inputElapsed * 1000.0);
+#endif
 }
 
 - (void)textViewDidChangeSelection:(UITextView *)textView {
@@ -3343,12 +3365,53 @@ static dispatch_queue_t chat_presentation_queue;
 #ifdef DEBUG
     CFTimeInterval started = DCPerfNow();
 #endif
+    DCServerCommunicator *communicator = DCServerCommunicator.sharedInstance;
+    DCChannel *channel = communicator.selectedChannel;
+    DCMessageStore *store = [DCMessageStore sharedInstance];
+    BOOL keepCurrentWindow = !self.readOnlyMessageListMode &&
+        self.chatTableView && channel.snowflake.length &&
+        self.displayedMessageChannel == channel &&
+        [self.currentWindow.channelSnowflake isEqualToString:channel.snowflake] &&
+        [self.unreadBoundaryChannelID isEqualToString:channel.snowflake] &&
+        self.messages.count > 0 && communicator.readyReadStateAvailable &&
+        [store hasOpenedChannelThisSession:channel.snowflake] &&
+        self.unreadInitialPositionComplete && !self.unreadNeedsFirstEntryPosition &&
+        !self.transitioningChatWindow && !self.restoringWindowPosition &&
+        !self.loadingOlderMessages && !self.loadingNewerMessages &&
+        !self.reconcilingChannelID && !self.forwardMomentumDisplayLink &&
+        self.deferredWindowTrimDirection == DCWindowTrimDirectionNone &&
+        [store windowForChannel:channel.snowflake] == self.currentWindow;
+
+#ifdef DEBUG
+    if (!keepCurrentWindow) {
+        DCPerfLog(@"ReadyStall", @"chat fallback readonly=%d table=%d channel=%d displayed=%d window=%d boundary=%d messages=%lu ready=%d opened=%d positioned=%d firstEntry=%d transition=%d restoring=%d older=%d newer=%d reconcile=%d momentum=%d trim=%ld storeWindow=%d",
+                  self.readOnlyMessageListMode, self.chatTableView != nil, channel.snowflake.length > 0,
+                  self.displayedMessageChannel == channel, [self.currentWindow.channelSnowflake isEqualToString:channel.snowflake],
+                  [self.unreadBoundaryChannelID isEqualToString:channel.snowflake], (unsigned long)self.messages.count,
+                  communicator.readyReadStateAvailable, channel.snowflake.length && [store hasOpenedChannelThisSession:channel.snowflake],
+                  self.unreadInitialPositionComplete, self.unreadNeedsFirstEntryPosition, self.transitioningChatWindow,
+                  self.restoringWindowPosition, self.loadingOlderMessages, self.loadingNewerMessages,
+                  self.reconcilingChannelID != nil, self.forwardMomentumDisplayLink != nil,
+                  (long)self.deferredWindowTrimDirection, channel.snowflake.length && [store windowForChannel:channel.snowflake] == self.currentWindow);
+    }
+#endif
     [self invalidatePendingMessageLoads];
     self.unreadEntryStateVerified = YES;
 #ifdef DEBUG
     CFTimeInterval activationStarted = DCPerfNow();
 #endif
-    [self activateSelectedChannel];
+    if (keepCurrentWindow) {
+        [self refreshSelectedChannelChrome];
+        [self.referencePresentationCache removeAllObjects];
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"SelectedChannelChanged"
+                                                            object:channel];
+        if (self.currentWindow.atPresentTime && !self.currentWindow.hasMoreAfter)
+            [self handleForwardReconcile];
+        [self updateJumpToPresentButtonVisibility];
+        [self updateMessageEdgeLoadingIndicators];
+    } else {
+        [self activateSelectedChannel];
+    }
 #ifdef DEBUG
     CFTimeInterval activationElapsed = DCPerfNow() - activationStarted;
     CFTimeInterval identityStarted = DCPerfNow();
@@ -3362,7 +3425,8 @@ static dispatch_queue_t chat_presentation_queue;
         [[DCMessageStore sharedInstance] scheduleCheckpointForWindow:self.currentWindow];
     [self acknowledgeNewestMessageIfFollowingLiveTail];
 #ifdef DEBUG
-    DCPerfLog(@"SchedulingPerf", @"chat READY observer total %.3fs activation %.3fs identity %.3fs",
+    DCPerfLog(@"SchedulingPerf", @"chat READY observer %@ total %.3fs activation %.3fs identity %.3fs",
+              keepCurrentWindow ? @"retained window" : @"full activation",
               DCPerfNow() - started, activationElapsed, identityElapsed);
 #endif
 }
@@ -3463,7 +3527,11 @@ static dispatch_queue_t chat_presentation_queue;
                 return;
             }
 
-            if (!delta) return;
+            if (!delta) {
+                // An already-current window may have become readable during reconnect.
+                [self acknowledgeNewestMessageIfFollowingLiveTail];
+                return;
+            }
             BOOL followLiveTail =
                 !window.hasMoreAfter &&
                 self.chatTableView.contentOffset.y <= 10.0f;
@@ -3551,7 +3619,10 @@ static dispatch_queue_t chat_presentation_queue;
                 }
                 if (!present) [toInsert addObject:msg];
             }
-            if (toInsert.count == 0) return;
+            if (toInsert.count == 0) {
+                [self acknowledgeNewestMessageIfFollowingLiveTail];
+                return;
+            }
 
             if ([DCTools isOriginalIPad] && followLiveTail &&
                 self.messages.count + toInsert.count > (NSUInteger)DCChatWindowCeiling()) {
@@ -4510,15 +4581,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     NSUInteger oldCount =
         self.messages.count;
 
-    NSUInteger newModelIndex =
-        self.messages.count;
-
     [self.messages addObject:newMessage];
 
-    NSInteger newRow =
-        [self rowForModelIndex:newModelIndex];
-
-    NSAssert(newRow == 0,
+    NSAssert([self rowForModelIndex:oldCount] == 0,
              @"Newest model object must map to row zero");
 
     /*
@@ -8175,6 +8240,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)resizeInputField {
+    self.composerResizePending = NO;
     static const CGFloat kMaxLines_iPhone   = 5.0f;
     static const CGFloat kMaxLines_iPad     = 10.0f;
     static const CGFloat kSingleLineHeight = 34.0f;

@@ -42,7 +42,6 @@
 @property (strong, nonatomic) DCGuild *optionGuild;
 @property (assign, nonatomic) BOOL shouldAttemptColdChatRestore;
 @property (assign, nonatomic) BOOL coldChatRestoreAlreadyHandled;
-@property (strong, nonatomic) NSMutableSet *folderIconHydrationRequests;
 @property (assign, nonatomic) BOOL guildFolderAnimationInProgress;
 @property (assign, nonatomic) BOOL guildTableReloadPending;
 @property (strong, nonatomic) NSMutableDictionary *channelListStatesByGuildKey;
@@ -50,6 +49,7 @@
 @property (assign, nonatomic) BOOL pendingMessageAckFullReload;
 @property (assign, nonatomic) BOOL messageAckRefreshScheduled;
 @property (assign, nonatomic) BOOL pendingEarlyReadyActivity;
+@property (assign, nonatomic) NSUInteger readyMenuRefreshGeneration;
 @property (strong, nonatomic) NSMutableIndexSet *mentionedGuildRows;
 @property (strong, nonatomic) DCUnreadEdgeIndicatorView *topUnreadIndicator;
 @property (strong, nonatomic) DCUnreadEdgeIndicatorView *bottomUnreadIndicator;
@@ -1762,6 +1762,10 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
 
 - (void)handleReady {
     dispatch_async(dispatch_get_main_queue(), ^{
+#ifdef DEBUG
+        CFTimeInterval started = DCPerfNow();
+#endif
+        NSUInteger generation = ++self.readyMenuRefreshGeneration;
         // Capture the visible channel anchor before READY replaces guild/channel
         // objects so the restored position follows the same channel, not a row.
         [self saveChannelListStateForGuild:self.selectedGuild];
@@ -1802,14 +1806,46 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
         self.selectedChannel = canonicalSelectedChannel;
 
         [self synchronizeSelectedGuildUI];
-
+#ifdef DEBUG
+        CFTimeInterval chromeFinished = DCPerfNow();
+#endif
+        if (!self.isViewLoaded || !self.view.window) {
+            [self.refreshControl endRefreshing];
+            [self attemptColdChatRestoreIfNeeded];
+            return;
+        }
         [self reloadGuildTableFromCanonicalState];
+#ifdef DEBUG
+        CFTimeInterval guildFinished = DCPerfNow();
+#endif
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.008 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (generation != self.readyMenuRefreshGeneration) return;
+        if (!self.isViewLoaded || !self.view.window) {
+            [self.refreshControl endRefreshing];
+            [self attemptColdChatRestoreIfNeeded];
+            return;
+        }
+#ifdef DEBUG
+        CFTimeInterval channelStarted = DCPerfNow();
+#endif
+        [self saveChannelListStateForGuild:self.selectedGuild];
         [self reloadChannelTableForSelectedGuildRestoringScroll];
-
+#ifdef DEBUG
+        CFTimeInterval channelFinished = DCPerfNow();
+#endif
         [self installMenuRefreshControls];
         [self.refreshControl endRefreshing];
 
         [self attemptColdChatRestoreIfNeeded];
+#ifdef DEBUG
+        CFTimeInterval finished = DCPerfNow();
+        DCPerfLog(@"ReadyStall", @"menu refresh elapsed %.1fms selection/chrome %.1fms guilds %.1fms channels %.1fms finish %.1fms",
+                  (finished - started) * 1000.0, (chromeFinished - started) * 1000.0,
+                  (guildFinished - chromeFinished) * 1000.0,
+                  (channelFinished - channelStarted) * 1000.0,
+                  (finished - channelFinished) * 1000.0);
+#endif
+        });
     });
 }
 
@@ -1861,6 +1897,16 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
     }
 }
 
+- (void)requestDisplayedGuildIcon:(DCGuild *)guild {
+    if (!guild.iconID.length || (guild.icon && ![[DCUser defaultAvatars] containsObject:guild.icon])) return;
+    NSString *hash = [guild.iconID copy];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        DCServerCommunicator *communicator = DCServerCommunicator.sharedInstance;
+        if ([guild.iconID isEqualToString:hash] && [communicator.guilds containsObject:guild])
+            [communicator loadGuildIconHash:hash forGuild:guild];
+    });
+}
+
 - (void)reloadGuild:(NSNotification *)notification {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1875,14 +1921,34 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
         return;
     }
 
-    // A folder-cache miss may have lazily requested this guild icon. A normal
-    // RELOAD GUILD means the runtime asset/state changed, so allow future
-    // recovery attempts and let the folder row reevaluate its composite key.
-    if (guild.snowflake.length)
-        [self.folderIconHydrationRequests removeObject:guild.snowflake];
-
     // Hidden menu tables refresh from canonical state when they become visible again.
     if (!self.isViewLoaded || self.view.window == nil) {
+        return;
+    }
+
+    if ([notification.userInfo[@"iconOnly"] boolValue]) {
+        if (self.guildFolderAnimationInProgress) {
+            self.guildTableReloadPending = YES;
+            return;
+        }
+        if (self.displayGuilds.count != [self.guildTableView numberOfRowsInSection:0]) return;
+        NSMutableArray *folders = [NSMutableArray array];
+        for (NSIndexPath *path in [self.guildTableView indexPathsForVisibleRows]) {
+            if (path.section != 0 || path.row >= self.displayGuilds.count) continue;
+            id entry = [self.displayGuilds objectAtIndex:path.row];
+            if (entry == guild) {
+                DCGuildTableViewCell *cell = (id)[self.guildTableView cellForRowAtIndexPath:path];
+                if ([cell isKindOfClass:[DCGuildTableViewCell class]])
+                    cell.guildAvatar.image = guild.compositedIcon ?: [DCInterfaceStyle guildIconBaseImage];
+            } else if ([entry isKindOfClass:[DCGuildFolder class]]) {
+                DCGuildFolder *folder = entry;
+                NSUInteger index = [folder.guildIds indexOfObject:guild.snowflake];
+                if (index != NSNotFound && index < 4 && (!folder.icon ||
+                    ![folder.iconCacheKey isEqualToString:[self compositeCacheKeyForFolder:folder]]))
+                    [folders addObject:path];
+            }
+        }
+        if (folders.count) [self.guildTableView reloadRowsAtIndexPaths:folders withRowAnimation:UITableViewRowAnimationNone];
         return;
     }
 
@@ -2683,6 +2749,7 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
                 // The 48pt tile is precomposited when the guild icon changes.
                 cell.guildAvatar.image = guildAtRowIndex.compositedIcon
                     ?: [DCInterfaceStyle guildIconBaseImage];
+                [self requestDisplayedGuildIcon:guildAtRowIndex];
             } else if ([objectAtRowIndex isKindOfClass:[DCGuildFolder class]]) {
                 DCGuildFolder *folderAtRowIndex = objectAtRowIndex;
                 
@@ -2761,13 +2828,7 @@ static const CGFloat DCGuildMentionBadgeCenterFromBottom = 11.0f;
                         (!guild.icon || [[DCUser defaultAvatars] containsObject:guild.icon]);
                     if (waitingForHashBackedIcon) {
                         allSourcesReady = NO;
-                        if (!self.folderIconHydrationRequests)
-                            self.folderIconHydrationRequests = [NSMutableSet set];
-                        if (![self.folderIconHydrationRequests containsObject:guild.snowflake]) {
-                            [self.folderIconHydrationRequests addObject:guild.snowflake];
-                            [DCServerCommunicator.sharedInstance
-                                loadGuildIconHash:guild.iconID forGuild:guild];
-                        }
+                        [self requestDisplayedGuildIcon:guild];
                         continue;
                     }
 
